@@ -1,0 +1,36 @@
+[package]
+name = "remvia-agent"
+description = "Remvia Agent für Windows, Linux und macOS"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+bytes = "1.12.2"
+clap = { version = "4.6.10", features = ["derive"] }
+dirs = "7.0.0"
+futures-util = "0.3.34"
+hostname = "0.4.2"
+remvia-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-tungstenite = "0.30.0"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+uuid = { version = "1.29.3", features = ["v4"] }
+webrtc = "0.21.3"
+
+# Bindings zur installierten libvpx-Version zur Build-Zeit erzeugen (braucht clang).
+env-libvpx-sys = { version = "5", features = ["generate"] }
+rtc = "0.21.3"
+async-trait = "0.1.92"
+
+# Windows/macOS: Bildschirmaufnahme über scap (WGC bzw. ScreenCaptureKit).
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+scap = "0.0.8"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.14", features = ["screencast", "remote_desktop"] }
+pipewire = "0.8"  # muss zur Version in scap passen (links = "pipewire-0.3")

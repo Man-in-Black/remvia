@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "remvia-server",
+      "runtimeExecutable": "target/release/remvia-server",
+      "runtimeArgs": ["--listen", "127.0.0.1:8080", "--web-dir", "web"],
+      "port": 8080
+    }
+  ]
+}

@@ -1,0 +1,56 @@
+//! Plattformunabhängige Schnittstelle zur Bildschirmaufnahme.
+//!
+//! - Linux (Wayland und X11): xdg-desktop-portal ScreenCast + PipeWire,
+//!   mit Restore-Token, damit die Freigabe nur einmal bestätigt werden muss.
+//! - Windows/macOS: vorerst über die Bibliothek `scap`.
+
+use std::time::Duration;
+
+use anyhow::Result;
+
+use remvia_proto::InputEvent;
+
+use crate::convert::PixelLayout;
+
+/// Eingabe-Events vom Viewer, die die Aufnahme-Sitzung ausführen soll.
+pub type InputReceiver = tokio::sync::mpsc::UnboundedReceiver<InputEvent>;
+
+#[cfg(target_os = "linux")]
+mod portal;
+#[cfg(not(target_os = "linux"))]
+mod scap_backend;
+
+/// Ein unkomprimiertes Bild, wie es von der Aufnahme kommt.
+pub struct RawFrame {
+    pub data: Vec<u8>,
+    pub width: usize,
+    pub height: usize,
+    /// Bytes pro Zeile in `data`.
+    pub stride: usize,
+    pub layout: PixelLayout,
+}
+
+pub trait ScreenCapture {
+    /// Wartet höchstens `timeout` auf das nächste Bild.
+    /// `Ok(None)` heißt: kein neues Bild (Bildschirm unverändert).
+    /// `Err` heißt: Aufnahme beendet.
+    fn next_frame(&mut self, timeout: Duration) -> Result<Option<RawFrame>>;
+}
+
+/// Öffnet die Bildschirmaufnahme. Kann blockieren, bis der Benutzer die
+/// Freigabe bestätigt hat. Mit `control` werden die Eingaben aus `input`
+/// auf dem Gerät ausgeführt.
+pub fn open(fps: u32, input: InputReceiver, control: bool) -> Result<Box<dyn ScreenCapture>> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(Box::new(portal::PortalCapture::open(fps, input, control)?))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if control {
+            tracing::warn!("Fernsteuerung ist unter Windows/macOS noch nicht umgesetzt – nur Ansehen");
+        }
+        drop(input);
+        Ok(Box::new(scap_backend::ScapCapture::open(fps)?))
+    }
+}

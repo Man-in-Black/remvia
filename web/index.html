@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Remvia</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="logo">◆</span> Remvia</div>
+    <div id="status" class="status">Getrennt</div>
+  </header>
+
+  <main id="home" class="home">
+    <section class="card">
+      <h2>Verbinden</h2>
+      <form id="connect-form" class="connect">
+        <input id="device-id" inputmode="numeric" autocomplete="off"
+               placeholder="Geräte-ID, z. B. 123 456 789" aria-label="Geräte-ID">
+        <button type="submit">Verbinden</button>
+      </form>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Online-Geräte</h2>
+        <button id="refresh" class="ghost" type="button">Aktualisieren</button>
+      </div>
+      <ul id="devices" class="devices"><li class="empty">Keine Geräte online</li></ul>
+    </section>
+  </main>
+
+  <section id="session" class="session" hidden>
+    <div class="session-bar">
+      <span id="session-title"></span>
+      <span id="session-stats" class="muted"></span>
+      <button id="disconnect" class="danger" type="button">Trennen</button>
+    </div>
+    <div class="stage">
+      <video id="screen" autoplay playsinline muted tabindex="0"></video>
+      <div id="stage-hint" class="stage-hint">Warte auf Bild …</div>
+    </div>
+  </section>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
