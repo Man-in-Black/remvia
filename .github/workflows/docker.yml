@@ -52,13 +52,16 @@ jobs:
           cache-to: type=gha,mode=max
       # Zusätzlich als Datei, für Server ohne Zugang zur Registry:
       #   gh run download -n remvia-image-arm64 && gunzip -c remvia-arm64.tar.gz | docker load
+      - id: name
+        if: github.event_name != 'pull_request'
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/remvia:latest" >> "$GITHUB_OUTPUT"
       - name: Image-Datei arm64
         if: github.event_name != 'pull_request'
         uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/arm64
-          tags: ghcr.io/${{ github.repository_owner }}/remvia:latest
+          tags: ${{ steps.name.outputs.image }}
           outputs: type=docker,dest=remvia-arm64.tar
           cache-from: type=gha
       - name: Image-Datei amd64
@@ -67,7 +70,7 @@ jobs:
         with:
           context: .
           platforms: linux/amd64
-          tags: ghcr.io/${{ github.repository_owner }}/remvia:latest
+          tags: ${{ steps.name.outputs.image }}
           outputs: type=docker,dest=remvia-amd64.tar
           cache-from: type=gha
       - name: Komprimieren
