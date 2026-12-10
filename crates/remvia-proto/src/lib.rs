@@ -6,10 +6,50 @@
 use serde::{Deserialize, Serialize};
 
 /// Protokollversion; wird im `hello` mitgeschickt.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Name des WebRTC-DataChannels für Eingabe-Events.
 pub const INPUT_CHANNEL: &str = "input";
+
+/// Name des WebRTC-DataChannels für Steuer-Nachrichten ([`ViewerControl`],
+/// [`AgentControl`]).
+pub const CONTROL_CHANNEL: &str = "control";
+
+/// Name des WebRTC-DataChannels für Dateiübertragungen ([`FileMessage`] als
+/// Text, Dateiinhalt als Binärnachrichten).
+pub const FILE_CHANNEL: &str = "files";
+
+/// Größe eines Datei-Blocks auf dem Dateikanal.
+pub const FILE_CHUNK_SIZE: usize = 16 * 1024;
+
+/// TCP-Port für Direktverbindungen im LAN (WebSocket, gleiches Protokoll
+/// wie `/ws/viewer`).
+pub const LAN_PORT: u16 = 21118;
+/// UDP-Port für die Gerätesuche im LAN.
+pub const DISCOVERY_PORT: u16 = 21119;
+/// Suchanfrage (UDP-Broadcast).
+pub const DISCOVERY_REQUEST: &[u8] = b"REMVIA-DISCOVER-1";
+
+/// Antwort auf die Gerätesuche.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DiscoveryReply {
+    pub device_id: DeviceId,
+    pub hostname: String,
+    pub port: u16,
+}
+
+/// Was ein Agent signiert, um seine Identität zu beweisen.
+pub fn agent_proof_message(nonce: &str, device_id: &str) -> String {
+    format!("remvia-agent-v1|{nonce}|{device_id}")
+}
+
+/// Relay-Binärrahmen auf dem Signaling-WebSocket beginnen mit der
+/// Sitzungs-ID (UUID als Text, 36 Bytes); danach folgt der verschlüsselte
+/// Rahmen (siehe `remvia-core::relay`). Der Server leitet sie nur weiter.
+pub const RELAY_SESSION_ID_LEN: usize = 36;
+
+/// Iterationen für PBKDF2-HMAC-SHA256 bei der Kennwortableitung.
+pub const PBKDF2_ITERATIONS: u32 = 600_000;
 
 /// Eindeutige Kennung einer Sitzung (vom Server vergeben).
 pub type SessionId = String;
@@ -56,6 +96,19 @@ pub enum AgentToServer {
     Hello {
         protocol: u32,
         device: DeviceInfo,
+        /// Öffentlicher Ed25519-Schlüssel des Geräts (Base64). Der Server
+        /// merkt ihn sich beim ersten Kontakt; danach kann niemand sonst
+        /// unter dieser Geräte-ID auftreten.
+        public_key: String,
+    },
+    /// Antwort auf [`ServerToAgent::Challenge`]: Ed25519-Signatur (Base64)
+    /// über [`agent_proof_message`].
+    Proof {
+        signature: String,
+    },
+    /// Gerät einem Benutzerkonto zuordnen (API-Token aus dem Client-Login).
+    Claim {
+        token: String,
     },
     Offer {
         session_id: SessionId,
@@ -64,6 +117,12 @@ pub enum AgentToServer {
     IceCandidate {
         session_id: SessionId,
         candidate: IceCandidate,
+    },
+    /// Antwort auf eine Relay-Sitzungsanfrage: öffentlicher ECDH-Schlüssel
+    /// des Agents (statt eines WebRTC-Offers).
+    RelayAccept {
+        session_id: SessionId,
+        key: String,
     },
     /// Agent beendet oder lehnt eine Sitzung ab.
     SessionClosed {
@@ -76,13 +135,29 @@ pub enum AgentToServer {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerToAgent {
+    /// Nach `hello`: Agent muss den Besitz seines Schlüssels beweisen.
+    Challenge {
+        nonce: String,
+    },
     Welcome {
         device_id: DeviceId,
+        /// Benutzerkonto, dem das Gerät zugeordnet ist.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<String>,
+    },
+    /// Antwort auf [`AgentToServer::Claim`].
+    Claimed {
+        owner: Option<String>,
+        message: Option<String>,
     },
     /// Ein Viewer möchte sich verbinden; der Agent soll ein Offer erstellen.
     SessionRequest {
         session_id: SessionId,
         ice_servers: Vec<IceServer>,
+        /// Gesetzt, wenn der Viewer über das Relay statt WebRTC verbinden
+        /// will: sein öffentlicher ECDH-Schlüssel (siehe `remvia-core`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relay_key: Option<String>,
     },
     Answer {
         session_id: SessionId,
@@ -108,6 +183,9 @@ pub enum ViewerToServer {
     ListDevices,
     Connect {
         device_id: DeviceId,
+        /// Öffentlicher ECDH-Schlüssel für eine Relay-Sitzung (statt WebRTC).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relay_key: Option<String>,
     },
     Answer {
         session_id: SessionId,
@@ -137,6 +215,11 @@ pub enum ServerToViewer {
     Offer {
         session_id: SessionId,
         sdp: String,
+    },
+    /// Relay-Sitzung angenommen: öffentlicher ECDH-Schlüssel des Agents.
+    RelayAccept {
+        session_id: SessionId,
+        key: String,
     },
     IceCandidate {
         session_id: SessionId,
@@ -197,6 +280,203 @@ pub enum MouseButton {
     Forward,
 }
 
+// ------------------------------------------------------------------ Steuerkanal
+
+/// Viewer → Agent über den Steuerkanal.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ViewerControl {
+    /// Antwort auf [`AgentControl::AuthChallenge`] mit Kennwort:
+    /// `hex(HMAC-SHA256(PBKDF2(kennwort, salt), nachricht))`, siehe
+    /// [`auth_message`].
+    AuthPassword {
+        response: String,
+        /// Name des Technikers für das Sitzungsfenster am Gerät.
+        #[serde(default)]
+        viewer_name: Option<String>,
+    },
+    /// Bitte um Bestätigung durch den Benutzer am Gerät.
+    AuthConfirm { viewer_name: String },
+    /// Bildschirm wählen; [`ALL_MONITORS`] = alle zusammen.
+    SelectMonitor { index: u32 },
+    /// Bildrate (1–60) und Bitrate in kbit/s (200–20000); der Agent begrenzt.
+    SetQuality { fps: u32, bitrate_kbps: u32 },
+    SetClipboardSync { enabled: bool },
+    /// Zwischenablage des Viewers → Gerät.
+    Clipboard { text: String },
+    /// Text auf dem Gerät eintippen (z. B. Zwischenablage in ein Feld, das
+    /// kein Einfügen erlaubt).
+    TypeText { text: String },
+    Chat { text: String },
+    /// Verzeichnis auflisten; `None` = Startverzeichnis.
+    ListDir { path: Option<String> },
+    /// Datei vom Gerät herunterladen; Antwort auf dem Dateikanal.
+    Download { id: u32, path: String },
+}
+
+/// Agent → Viewer über den Steuerkanal.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentControl {
+    AuthChallenge {
+        /// Zufallswert (hex) für diese Anmeldung.
+        nonce: String,
+        /// Salt (hex) für PBKDF2, falls ein Kennwort gesetzt ist.
+        salt: Option<String>,
+        iterations: u32,
+        /// Anmeldung per Kennwort möglich.
+        password: bool,
+        /// Bestätigung am Gerät möglich.
+        confirm: bool,
+    },
+    AuthResult { ok: bool, message: Option<String> },
+    /// Nach erfolgreicher Anmeldung und sobald die Aufnahme läuft.
+    SessionInfo {
+        monitors: Vec<MonitorInfo>,
+        monitor: u32,
+        control: bool,
+        clipboard: bool,
+        files: bool,
+    },
+    MonitorChanged { index: u32 },
+    /// Zwischenablage des Geräts → Viewer.
+    Clipboard { text: String },
+    Chat { text: String },
+    DirListing {
+        path: String,
+        parent: Option<String>,
+        entries: Vec<DirEntry>,
+    },
+    /// Der Benutzer am Gerät hat die Sitzung beendet.
+    SessionEnded { reason: String },
+    Error { message: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MonitorInfo {
+    pub index: u32,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    /// Lage im Gesamtbild bei [`ALL_MONITORS`] (logische Pixel).
+    #[serde(default)]
+    pub x: i32,
+    #[serde(default)]
+    pub y: i32,
+}
+
+/// Monitor-Index für „alle Bildschirme zusammen“.
+pub const ALL_MONITORS: u32 = u32::MAX;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DirEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+// ------------------------------------------------------------------ Dateikanal
+
+/// Kopf-Nachrichten auf dem Dateikanal (beide Richtungen). Zwischen `start`
+/// und `end` folgen die Daten als Binärnachrichten; pro Richtung läuft
+/// höchstens eine Übertragung gleichzeitig.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FileMessage {
+    Start { id: u32, name: String, size: u64 },
+    End { id: u32 },
+    /// Bestätigung des Empfängers, wohin die Datei gespeichert wurde.
+    Saved { id: u32, path: String },
+    Error { id: u32, message: String },
+}
+
+// ------------------------------------------------------------------ Anmeldung
+
+/// Text, über den bei der Kennwort-Anmeldung der HMAC gebildet wird. Er
+/// enthält die DTLS-Fingerabdrücke beider Seiten: Schaltet sich ein
+/// manipulierter Server dazwischen, sehen Agent und Viewer verschiedene
+/// Fingerabdrücke und die Prüfung schlägt fehl.
+pub fn auth_message(nonce_hex: &str, agent_fingerprint: &str, viewer_fingerprint: &str) -> String {
+    format!(
+        "remvia-auth-v1|{nonce_hex}|{}|{}",
+        agent_fingerprint.to_ascii_uppercase(),
+        viewer_fingerprint.to_ascii_uppercase()
+    )
+}
+
+/// Text für den Sicherheitscode (SHA-256, erste 4 Bytes → 6 Ziffern).
+pub fn sas_message(agent_fingerprint: &str, viewer_fingerprint: &str) -> String {
+    format!(
+        "remvia-sas-v1|{}|{}",
+        agent_fingerprint.to_ascii_uppercase(),
+        viewer_fingerprint.to_ascii_uppercase()
+    )
+}
+
+/// Liest den ersten `a=fingerprint:<algo> <wert>`-Eintrag aus einer SDP.
+pub fn sdp_fingerprint(sdp: &str) -> Option<String> {
+    sdp.lines()
+        .find_map(|l| l.trim().strip_prefix("a=fingerprint:"))
+        .and_then(|v| v.split_whitespace().nth(1))
+        .map(|v| v.to_ascii_uppercase())
+}
+
+// ------------------------------------------------------------------ Agent ↔ Oberfläche
+
+/// JSON-Zeilen zwischen Agent und `remvia-ui` (stdin/stdout des Fensters).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum UiLine {
+    // Sitzungsfenster
+    /// Chat-Nachricht (Agent → Fenster: vom Techniker, Fenster → Agent: vom Benutzer).
+    Chat { text: String },
+    /// Benutzer beendet die Sitzung.
+    End,
+
+    // Hauptfenster: Agent → Fenster
+    Otp { password: String },
+    Status { online: bool },
+    Config(UiConfig),
+    /// Ergebnis einer Änderung.
+    Result { ok: bool, message: String },
+
+    // Hauptfenster: Fenster → Agent
+    NewOtp,
+    GetConfig,
+    SetOptions {
+        #[serde(default)]
+        confirm: Option<bool>,
+        #[serde(default)]
+        clipboard: Option<bool>,
+        #[serde(default)]
+        files: Option<bool>,
+        #[serde(default)]
+        upload_dir: Option<String>,
+        #[serde(default)]
+        lan: Option<bool>,
+    },
+    /// `None` = dauerhaftes Kennwort entfernen.
+    SetPassword { password: Option<String> },
+    SetServer { url: String },
+    /// Gerät dem angemeldeten Konto zuordnen (API-Token).
+    Claim { token: String },
+}
+
+/// Einstellungen des Agents für das Hauptfenster.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct UiConfig {
+    pub device_id: String,
+    pub server: String,
+    pub password_set: bool,
+    pub confirm: bool,
+    pub clipboard: bool,
+    pub files: bool,
+    pub upload_dir: String,
+    pub lan: bool,
+    /// Konto, dem das Gerät am Server zugeordnet ist.
+    pub owner: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,6 +485,7 @@ mod tests {
     fn viewer_connect_json() {
         let msg = ViewerToServer::Connect {
             device_id: "123456789".into(),
+            relay_key: None,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert_eq!(json, r#"{"type":"connect","device_id":"123456789"}"#);
@@ -231,5 +512,25 @@ mod tests {
         let json = serde_json::to_string(&ev).unwrap();
         assert_eq!(json, r#"{"type":"mouse_button","button":"left","down":true}"#);
         assert_eq!(serde_json::from_str::<InputEvent>(&json).unwrap(), ev);
+    }
+
+    #[test]
+    fn fingerprint_from_sdp() {
+        let sdp = "v=0\r\na=group:BUNDLE 0\r\na=fingerprint:sha-256 ab:CD:01\r\n";
+        assert_eq!(sdp_fingerprint(sdp).as_deref(), Some("AB:CD:01"));
+        assert_eq!(sdp_fingerprint("v=0"), None);
+    }
+
+    #[test]
+    fn control_json() {
+        let m = ViewerControl::SelectMonitor { index: 1 };
+        assert_eq!(serde_json::to_string(&m).unwrap(), r#"{"type":"select_monitor","index":1}"#);
+        let a: AgentControl = serde_json::from_str(r#"{"type":"chat","text":"hi"}"#).unwrap();
+        assert_eq!(a, AgentControl::Chat { text: "hi".into() });
+    }
+
+    #[test]
+    fn auth_message_is_case_insensitive() {
+        assert_eq!(auth_message("00", "ab", "cd"), "remvia-auth-v1|00|AB|CD");
     }
 }

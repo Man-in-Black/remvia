@@ -1,0 +1,42 @@
+# Remvia-Server mit Docker Compose.
+#
+#   cp .env.example .env      # anpassen
+#   docker compose up -d                       # nur Server (Port lokal 8080)
+#   docker compose --profile tunnel up -d      # zusätzlich Cloudflare-Tunnel
+#   docker compose logs remvia | grep Einrichtung   # Einrichtungslink
+#
+# Die Werte aus .env gelten als Standard und lassen sich in der Web-Oberfläche
+# (Verwaltung → Einstellungen) überschreiben. Adresse und Pfade im Container
+# sind hier fest vorgegeben.
+
+services:
+  remvia:
+    image: ghcr.io/man-in-black/remvia:latest
+    build: .
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      REMVIA_LISTEN: 0.0.0.0:8080
+      REMVIA_DATA_DIR: /data
+      REMVIA_WEB_DIR: /app/web
+    volumes:
+      - remvia-data:/data
+    ports:
+      # Standard nur lokal (für Reverse-Proxy oder Tunnel auf dem Host).
+      # Direkt erreichbar: REMVIA_PORT=8080 in .env setzen.
+      - "${REMVIA_PORT:-127.0.0.1:8080}:8080"
+
+  # Cloudflare-Tunnel (im Cloudflare-Dashboard angelegt, Ziel: http://remvia:8080)
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    profiles: [tunnel]
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+    depends_on: [remvia]
+
+volumes:
+  remvia-data:

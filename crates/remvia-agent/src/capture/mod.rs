@@ -8,13 +8,15 @@ use std::time::Duration;
 
 use anyhow::Result;
 
-use remvia_proto::InputEvent;
+use remvia_proto::{InputEvent, MonitorInfo};
 
 use crate::convert::PixelLayout;
 
 /// Eingabe-Events vom Viewer, die die Aufnahme-Sitzung ausführen soll.
 pub type InputReceiver = tokio::sync::mpsc::UnboundedReceiver<InputEvent>;
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod composite;
 #[cfg(target_os = "linux")]
 mod portal;
 #[cfg(not(target_os = "linux"))]
@@ -35,6 +37,15 @@ pub trait ScreenCapture {
     /// `Ok(None)` heißt: kein neues Bild (Bildschirm unverändert).
     /// `Err` heißt: Aufnahme beendet.
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<RawFrame>>;
+
+    /// Freigegebene Bildschirme.
+    fn monitors(&self) -> Vec<MonitorInfo>;
+
+    fn current_monitor(&self) -> u32;
+
+    /// Wechselt den übertragenen Bildschirm; [`remvia_proto::ALL_MONITORS`]
+    /// überträgt alle zusammen.
+    fn select_monitor(&mut self, index: u32) -> Result<()>;
 }
 
 /// Öffnet die Bildschirmaufnahme. Kann blockieren, bis der Benutzer die

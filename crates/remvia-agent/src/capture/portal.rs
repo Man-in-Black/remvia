@@ -16,7 +16,7 @@ use std::{
     os::fd::OwnedFd,
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
         Arc,
     },
@@ -45,79 +45,201 @@ use pw::{
     },
     stream::{StreamFlags, StreamState},
 };
-use remvia_proto::InputEvent;
+use remvia_proto::{InputEvent, MonitorInfo, ALL_MONITORS};
 use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 
-use super::{InputReceiver, RawFrame, ScreenCapture};
+use super::{
+    composite::{Canvas, Layout},
+    InputReceiver, RawFrame, ScreenCapture,
+};
 use crate::{
     convert::PixelLayout,
     keymap::{code_to_evdev, mouse_button_to_evdev},
 };
 
-pub struct PortalCapture {
-    frames: Receiver<RawFrame>,
+/// Ein freigegebener Bildschirm.
+#[derive(Debug, Clone)]
+struct Monitor {
+    node_id: u32,
+    /// Lage im Desktop (logische Pixel), falls das Portal sie meldet.
+    position: Option<(i32, i32)>,
+    /// Logische Größe (Koordinatenraum für absolute Mausbewegungen).
+    size: Option<(f64, f64)>,
+}
+
+fn layout_of_monitors(monitors: &[Monitor]) -> Layout {
+    let list: Vec<_> = monitors.iter().map(|m| (m.position, m.size)).collect();
+    Layout::new(&list)
+}
+
+/// Ein PipeWire-Thread, der Bilder mit seinem Index (`tag`) liefert.
+struct PwStream {
     stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl PwStream {
+    fn start(tag: usize, node_id: u32, fd: OwnedFd, fps: u32, tx: SyncSender<(usize, RawFrame)>) -> Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name(format!("remvia-pipewire-{tag}"))
+            .spawn(move || {
+                if let Err(e) = pipewire_thread(tag, node_id, fd, fps, tx, &stop2) {
+                    warn!("PipeWire: {e:#}");
+                }
+            })?;
+        Ok(Self { stop, thread: Some(thread) })
+    }
+}
+
+impl Drop for PwStream {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Laufende Aufnahme: ein Bildschirm oder alle zusammengesetzt.
+struct Running {
+    frames: Receiver<(usize, RawFrame)>,
+    /// Hält die Threads am Leben.
+    _streams: Vec<PwStream>,
+    /// Nur bei „alle“.
+    canvas: Option<Canvas>,
+}
+
+pub struct PortalCapture {
+    monitors: Vec<Monitor>,
+    /// Index des übertragenen Bildschirms oder [`ALL_MONITORS`].
+    current: Arc<AtomicUsize>,
+    fd: OwnedFd,
+    fps: u32,
+    running: Option<Running>,
     portal_stop: Option<oneshot::Sender<()>>,
     portal_thread: Option<JoinHandle<()>>,
-    pw_thread: Option<JoinHandle<()>>,
 }
 
 impl PortalCapture {
     /// `control`: Fernsteuerung anfragen (RemoteDesktop) statt nur Ansehen.
     pub fn open(fps: u32, input: InputReceiver, control: bool) -> Result<Self> {
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(u32, OwnedFd)>>(1);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(Vec<Monitor>, OwnedFd)>>(1);
         let (portal_stop, stop_rx) = oneshot::channel();
+        let current = Arc::new(AtomicUsize::new(0));
 
+        let cur = current.clone();
         let portal_thread = std::thread::Builder::new()
             .name("remvia-portal".into())
-            .spawn(move || portal_thread(control, ready_tx, stop_rx, input))?;
+            .spawn(move || portal_thread(control, ready_tx, stop_rx, input, cur))?;
 
         // Wartet ohne Zeitlimit: Der Benutzer muss die Freigabe bestätigen.
-        let (node_id, fd) = ready_rx
+        let (monitors, fd) = ready_rx
             .recv()
             .map_err(|_| anyhow!("Portal-Thread unerwartet beendet"))??;
-        info!("Freigabe erteilt (PipeWire-Knoten {node_id})");
+        info!("Freigabe erteilt: {} Bildschirm(e)", monitors.len());
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let (frame_tx, frames) = mpsc::sync_channel::<RawFrame>(2);
-        let stop2 = stop.clone();
-        let pw_thread = std::thread::Builder::new()
-            .name("remvia-pipewire".into())
-            .spawn(move || {
-                if let Err(e) = pipewire_thread(node_id, fd, fps, frame_tx, &stop2) {
-                    warn!("PipeWire: {e:#}");
-                }
-            })?;
-
-        Ok(Self {
-            frames,
-            stop,
+        let mut cap = Self {
+            monitors,
+            current,
+            fd,
+            fps,
+            running: None,
             portal_stop: Some(portal_stop),
             portal_thread: Some(portal_thread),
-            pw_thread: Some(pw_thread),
-        })
+        };
+        cap.start(0)?;
+        Ok(cap)
+    }
+
+    fn start(&mut self, index: usize) -> Result<()> {
+        self.running = None; // alte Threads zuerst beenden
+        let (tx, frames) = mpsc::sync_channel(2 * self.monitors.len().max(1));
+        let (streams, canvas) = if index == ALL_MONITORS as usize {
+            let streams = self
+                .monitors
+                .iter()
+                .enumerate()
+                .map(|(i, m)| PwStream::start(i, m.node_id, self.fd.try_clone()?, self.fps, tx.clone()))
+                .collect::<Result<Vec<_>>>()?;
+            (streams, Some(Canvas::new(layout_of_monitors(&self.monitors))))
+        } else {
+            let m = &self.monitors[index];
+            (vec![PwStream::start(index, m.node_id, self.fd.try_clone()?, self.fps, tx)?], None)
+        };
+        self.running = Some(Running { frames, _streams: streams, canvas });
+        self.current.store(index, Ordering::Relaxed);
+        Ok(())
     }
 }
 
 impl ScreenCapture for PortalCapture {
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<RawFrame>> {
-        match self.frames.recv_timeout(timeout) {
-            Ok(f) => Ok(Some(f)),
-            Err(RecvTimeoutError::Timeout) => Ok(None),
+        let Some(run) = &mut self.running else { bail!("kein Stream") };
+        let first = match run.frames.recv_timeout(timeout) {
+            Ok(f) => f,
+            Err(RecvTimeoutError::Timeout) => return Ok(None),
             Err(RecvTimeoutError::Disconnected) => bail!("PipeWire-Stream beendet"),
+        };
+        let Some(canvas) = &mut run.canvas else { return Ok(Some(first.1)) };
+        // Alle bereits vorliegenden Bilder einzeichnen, dann einmal ausgeben.
+        canvas.draw(first.0, &first.1);
+        while let Ok((i, f)) = run.frames.try_recv() {
+            canvas.draw(i, &f);
         }
+        Ok(Some(canvas.frame()))
+    }
+
+    fn monitors(&self) -> Vec<MonitorInfo> {
+        let layout = layout_of_monitors(&self.monitors);
+        self.monitors
+            .iter()
+            .zip(&layout.rects)
+            .enumerate()
+            .map(|(i, (m, r))| {
+                let (w, h) = m.size.unwrap_or((0.0, 0.0));
+                MonitorInfo {
+                    index: i as u32,
+                    name: format!("Bildschirm {}", i + 1),
+                    width: w as u32,
+                    height: h as u32,
+                    x: r.x as i32,
+                    y: r.y as i32,
+                }
+            })
+            .collect()
+    }
+
+    fn current_monitor(&self) -> u32 {
+        let c = self.current.load(Ordering::Relaxed);
+        if c == ALL_MONITORS as usize { ALL_MONITORS } else { c as u32 }
+    }
+
+    fn select_monitor(&mut self, index: u32) -> Result<()> {
+        if index == ALL_MONITORS {
+            if self.monitors.len() < 2 {
+                bail!("Nur ein Bildschirm freigegeben");
+            }
+            self.start(ALL_MONITORS as usize)?;
+            info!("Übertrage alle {} Bildschirme", self.monitors.len());
+            return Ok(());
+        }
+        if self.monitors.get(index as usize).is_none() {
+            bail!("Bildschirm {index} gibt es nicht");
+        }
+        self.start(index as usize)?;
+        info!("Wechsel zu Bildschirm {}", index + 1);
+        Ok(())
     }
 }
 
 impl Drop for PortalCapture {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.running = None;
         if let Some(tx) = self.portal_stop.take() {
             let _ = tx.send(());
-        }
-        if let Some(t) = self.pw_thread.take() {
-            let _ = t.join();
         }
         if let Some(t) = self.portal_thread.take() {
             let _ = t.join();
@@ -165,7 +287,7 @@ enum PortalSession {
     Control {
         rd: RemoteDesktop,
         session: Session<RemoteDesktop>,
-        stream: Stream,
+        streams: Vec<Stream>,
     },
     /// Nur ansehen.
     View { session: Session<Screencast> },
@@ -173,16 +295,28 @@ enum PortalSession {
 
 struct Negotiated {
     session: PortalSession,
-    node_id: u32,
+    monitors: Vec<Monitor>,
     fd: OwnedFd,
     token: Option<String>,
 }
 
+fn to_monitors(streams: &[Stream]) -> Vec<Monitor> {
+    streams
+        .iter()
+        .map(|s| Monitor {
+            node_id: s.pipe_wire_node_id(),
+            position: s.position(),
+            size: s.size().map(|(w, h)| (w as f64, h as f64)),
+        })
+        .collect()
+}
+
 fn portal_thread(
     control: bool,
-    ready: SyncSender<Result<(u32, OwnedFd)>>,
+    ready: SyncSender<Result<(Vec<Monitor>, OwnedFd)>>,
     stop_rx: oneshot::Receiver<()>,
     input: InputReceiver,
+    current: Arc<AtomicUsize>,
 ) {
     let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(rt) => rt,
@@ -217,12 +351,12 @@ fn portal_thread(
             }
         };
         save_token(control, neg.token.as_deref());
-        let _ = ready.send(Ok((neg.node_id, neg.fd)));
+        let _ = ready.send(Ok((neg.monitors, neg.fd)));
 
         let session = neg.session;
         match &session {
-            PortalSession::Control { rd, session, stream } => {
-                let mut injector = Injector::new(rd, session, stream);
+            PortalSession::Control { rd, session, streams } => {
+                let mut injector = Injector::new(rd, session, to_monitors(streams), current);
                 injector.run(input, stop_rx).await;
                 injector.release_all().await;
                 let _ = session.close().await;
@@ -269,7 +403,7 @@ async fn negotiate(control: bool, token: Option<&str>) -> Result<Negotiated> {
             SelectSourcesOptions::default()
                 .set_cursor_mode(cursor)
                 .set_sources(SourceType::MONITOR)
-                .set_multiple(false),
+                .set_multiple(true),
         )
         .await
         .context("Quellenauswahl")?
@@ -285,20 +419,19 @@ async fn negotiate(control: bool, token: Option<&str>) -> Result<Negotiated> {
         if !started.devices().contains(DeviceType::POINTER | DeviceType::KEYBOARD) {
             warn!("Nicht alle Eingabegeräte freigegeben: {:?}", started.devices());
         }
-        let stream = started
-            .streams()
-            .first()
-            .cloned()
-            .ok_or_else(|| anyhow!("Kein Bildschirm ausgewählt"))?;
-        log_stream(&stream);
+        let streams = started.streams().to_vec();
+        if streams.is_empty() {
+            bail!("Kein Bildschirm ausgewählt");
+        }
+        streams.iter().for_each(log_stream);
         let token = started.restore_token().map(str::to_owned);
         let fd = sc
             .open_pipe_wire_remote(&session, Default::default())
             .await
             .context("PipeWire-Verbindung öffnen")?;
         Ok(Negotiated {
-            node_id: stream.pipe_wire_node_id(),
-            session: PortalSession::Control { rd, session, stream },
+            monitors: to_monitors(&streams),
+            session: PortalSession::Control { rd, session, streams },
             fd,
             token,
         })
@@ -312,7 +445,7 @@ async fn negotiate(control: bool, token: Option<&str>) -> Result<Negotiated> {
             SelectSourcesOptions::default()
                 .set_cursor_mode(cursor)
                 .set_sources(SourceType::MONITOR)
-                .set_multiple(false)
+                .set_multiple(true)
                 .set_restore_token(token)
                 .set_persist_mode(PersistMode::ExplicitlyRevoked),
         )
@@ -326,19 +459,18 @@ async fn negotiate(control: bool, token: Option<&str>) -> Result<Negotiated> {
             .context("Freigabe starten")?
             .response()
             .context("Bildschirmfreigabe abgelehnt")?;
-        let stream = streams
-            .streams()
-            .first()
-            .cloned()
-            .ok_or_else(|| anyhow!("Kein Bildschirm ausgewählt"))?;
-        log_stream(&stream);
+        let list = streams.streams().to_vec();
+        if list.is_empty() {
+            bail!("Kein Bildschirm ausgewählt");
+        }
+        list.iter().for_each(log_stream);
         let token = streams.restore_token().map(str::to_owned);
         let fd = sc
             .open_pipe_wire_remote(&session, Default::default())
             .await
             .context("PipeWire-Verbindung öffnen")?;
         Ok(Negotiated {
-            node_id: stream.pipe_wire_node_id(),
+            monitors: to_monitors(&list),
             session: PortalSession::View { session },
             fd,
             token,
@@ -360,21 +492,28 @@ const WHEEL_STEP: f32 = 100.0;
 struct Injector<'a> {
     rd: &'a RemoteDesktop,
     session: &'a Session<RemoteDesktop>,
-    node_id: u32,
-    /// Logische Größe des Bildschirms (Koordinatenraum für absolute Bewegungen).
-    size: Option<(f64, f64)>,
+    monitors: Vec<Monitor>,
+    layout: Layout,
+    /// Index des gerade übertragenen Bildschirms oder [`ALL_MONITORS`].
+    current: Arc<AtomicUsize>,
     pressed_keys: HashSet<i32>,
     pressed_buttons: HashSet<i32>,
     wheel: (f32, f32),
 }
 
 impl<'a> Injector<'a> {
-    fn new(rd: &'a RemoteDesktop, session: &'a Session<RemoteDesktop>, stream: &Stream) -> Self {
+    fn new(
+        rd: &'a RemoteDesktop,
+        session: &'a Session<RemoteDesktop>,
+        monitors: Vec<Monitor>,
+        current: Arc<AtomicUsize>,
+    ) -> Self {
         Self {
             rd,
             session,
-            node_id: stream.pipe_wire_node_id(),
-            size: stream.size().map(|(w, h)| (w as f64, h as f64)),
+            layout: layout_of_monitors(&monitors),
+            monitors,
+            current,
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
             wheel: (0.0, 0.0),
@@ -382,8 +521,8 @@ impl<'a> Injector<'a> {
     }
 
     async fn run(&mut self, mut input: InputReceiver, mut stop_rx: oneshot::Receiver<()>) {
-        if self.size.is_none() {
-            warn!("Bildschirmgröße unbekannt – Mausbewegungen werden ignoriert");
+        if self.monitors.iter().any(|m| m.size.is_none()) {
+            warn!("Bildschirmgröße unbekannt – Mausbewegungen teilweise nicht möglich");
         }
         loop {
             tokio::select! {
@@ -401,11 +540,24 @@ impl<'a> Injector<'a> {
     async fn inject(&mut self, ev: InputEvent) -> ashpd::Result<()> {
         match ev {
             InputEvent::MouseMove { x, y } => {
-                if let Some((w, h)) = self.size {
-                    let x = (x.clamp(0.0, 1.0) as f64) * (w - 1.0);
-                    let y = (y.clamp(0.0, 1.0) as f64) * (h - 1.0);
+                let idx = self.current.load(Ordering::Relaxed);
+                let target = if idx == ALL_MONITORS as usize {
+                    self.layout
+                        .locate(x, y)
+                        .and_then(|(i, lx, ly)| Some((self.monitors.get(i)?.node_id, lx, ly)))
+                } else {
+                    match self.monitors.get(idx) {
+                        Some(Monitor { node_id, size: Some((w, h)), .. }) => Some((
+                            *node_id,
+                            (x.clamp(0.0, 1.0) as f64) * (w - 1.0),
+                            (y.clamp(0.0, 1.0) as f64) * (h - 1.0),
+                        )),
+                        _ => None,
+                    }
+                };
+                if let Some((node_id, x, y)) = target {
                     self.rd
-                        .notify_pointer_motion_absolute(self.session, self.node_id, x, y, Default::default())
+                        .notify_pointer_motion_absolute(self.session, node_id, x, y, Default::default())
                         .await?;
                 }
             }
@@ -447,8 +599,15 @@ impl<'a> Injector<'a> {
                     .notify_keyboard_keycode(self.session, key, key_state(down), Default::default())
                     .await?;
             }
-            InputEvent::Text { .. } => {
-                debug!("Text-Eingabe noch nicht unterstützt");
+            InputEvent::Text { text } => {
+                for ch in text.chars() {
+                    let sym = keysym_for(ch);
+                    for state in [KeyState::Pressed, KeyState::Released] {
+                        self.rd
+                            .notify_keyboard_keysym(self.session, sym, state, Default::default())
+                            .await?;
+                    }
+                }
             }
         }
         Ok(())
@@ -471,6 +630,16 @@ impl<'a> Injector<'a> {
     }
 }
 
+/// X11-Keysym für ein Zeichen (Latin-1 direkt, sonst Unicode-Keysym).
+fn keysym_for(ch: char) -> i32 {
+    match ch {
+        '\n' | '\r' => 0xff0d, // Return
+        '\t' => 0xff09,        // Tab
+        c if (' '..='~').contains(&c) || ('\u{a0}'..='\u{ff}').contains(&c) => c as i32,
+        c => 0x0100_0000 + c as i32,
+    }
+}
+
 fn key_state(down: bool) -> KeyState {
     if down {
         KeyState::Pressed
@@ -482,8 +651,9 @@ fn key_state(down: bool) -> KeyState {
 // ------------------------------------------------------------------ PipeWire
 
 struct StreamData {
+    tag: usize,
     format: VideoInfoRaw,
-    tx: SyncSender<RawFrame>,
+    tx: SyncSender<(usize, RawFrame)>,
     failed: Arc<AtomicBool>,
 }
 
@@ -498,10 +668,11 @@ fn layout_of(format: VideoFormat) -> Option<PixelLayout> {
 }
 
 fn pipewire_thread(
+    tag: usize,
     node_id: u32,
     fd: OwnedFd,
     fps: u32,
-    tx: SyncSender<RawFrame>,
+    tx: SyncSender<(usize, RawFrame)>,
     stop: &AtomicBool,
 ) -> Result<()> {
     pw::init();
@@ -521,6 +692,7 @@ fn pipewire_thread(
 
     let failed = Arc::new(AtomicBool::new(false));
     let data = StreamData {
+        tag,
         format: Default::default(),
         tx,
         failed: failed.clone(),
@@ -598,7 +770,7 @@ fn pipewire_thread(
                 stride,
                 layout,
             };
-            match data.tx.try_send(frame) {
+            match data.tx.try_send((data.tag, frame)) {
                 Ok(()) | Err(TrySendError::Full(_)) => {}
                 Err(TrySendError::Disconnected(_)) => data.failed.store(true, Ordering::Relaxed),
             }

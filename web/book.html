@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Adressbuch</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar"></header>
+  <main class="home wide">
+    <section class="card">
+      <div class="card-head">
+        <h2>Adressbuch</h2>
+        <input id="filter" type="search" placeholder="Suchen (Name, ID, Tag) …" aria-label="Suchen">
+      </div>
+      <ul id="book" class="devices"></ul>
+    </section>
+
+    <section class="card">
+      <h2 id="edit-title">Gerät hinzufügen</h2>
+      <form id="book-form" class="grid-form">
+        <input type="hidden" id="edit-id">
+        <label class="field"><span>Geräte-ID</span><input id="b-device" inputmode="numeric" required placeholder="123 456 789"></label>
+        <label class="field"><span>Name</span><input id="b-alias" placeholder="z. B. Empfang, PC Frau Müller"></label>
+        <label class="field"><span>Tags (mit Komma getrennt)</span><input id="b-tags" placeholder="Kunde A, Server"></label>
+        <label class="field span-2"><span>Notiz</span><input id="b-note"></label>
+        <div class="actions span-2">
+          <button type="submit" id="b-save">Speichern</button>
+          <button type="button" class="ghost" id="b-cancel" hidden>Abbrechen</button>
+        </div>
+      </form>
+    </section>
+
+    <section class="card" id="owned-card" hidden>
+      <h2>Meine Geräte</h2>
+      <p class="hint">Geräte, die über den Remvia-Client an Ihr Konto gebunden sind.</p>
+      <ul id="owned" class="devices"></ul>
+    </section>
+
+    <section class="card">
+      <h2>Konto</h2>
+      <div id="account"></div>
+      <form id="pw-form" class="grid-form" hidden>
+        <label class="field"><span>Aktuelles Kennwort</span><input id="pw-old" type="password" autocomplete="current-password" required></label>
+        <label class="field"><span>Neues Kennwort (mind. 10 Zeichen)</span><input id="pw-new" type="password" autocomplete="new-password" required minlength="10"></label>
+        <div class="actions span-2"><button type="submit">Kennwort ändern</button></div>
+      </form>
+      <div class="actions" id="totp-actions" hidden>
+        <button type="button" class="ghost" id="totp-renew">Authenticator neu einrichten</button>
+      </div>
+      <div id="totp-box" hidden>
+        <div class="qr" id="qr"></div>
+        <p class="hint">Manuell: <code id="totp-secret"></code></p>
+        <form id="totp-form" class="grid-form">
+          <label class="field"><span>Code</span><input id="totp-code" inputmode="numeric" required></label>
+          <div class="actions"><button type="submit">Aktivieren</button></div>
+        </form>
+        <ul class="codes" id="codes"></ul>
+      </div>
+    </section>
+  </main>
+  <script type="module" src="book.js"></script>
+</body>
+</html>

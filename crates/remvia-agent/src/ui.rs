@@ -1,0 +1,152 @@
+//! Startet `remvia-ui` (liegt neben dem Agent) für Dialoge und Fenster auf
+//! dem Gerät und spricht über stdin/stdout (JSON-Zeilen) mit ihm.
+
+use std::{path::PathBuf, process::Stdio, time::Duration};
+
+use anyhow::{bail, Context, Result};
+use remvia_proto::{UiConfig, UiLine as Line};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin, Command},
+    sync::mpsc,
+};
+use tracing::{debug, warn};
+
+/// Ereignisse aus den Fenstern.
+#[derive(Debug)]
+pub enum UiEvent {
+    /// Chat-Nachricht des Benutzers am Gerät.
+    Chat(String),
+    /// Benutzer hat „Sitzung beenden“ gewählt.
+    EndSession,
+    /// Benutzer möchte ein neues Einmal-Kennwort.
+    NewOtp,
+    /// Hauptfenster: Einstellungen abfragen/ändern.
+    Request(Line),
+    /// Fenster wurde geschlossen.
+    Closed,
+}
+
+fn ui_binary() -> Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    let dir = exe.parent().context("Programmverzeichnis unbekannt")?;
+    let name = if cfg!(windows) { "remvia-ui.exe" } else { "remvia-ui" };
+    let path = dir.join(name);
+    if !path.exists() {
+        bail!("{} nicht gefunden", path.display());
+    }
+    Ok(path)
+}
+
+/// Zeigt den Bestätigungsdialog. `Ok(true)` = zugelassen.
+pub async fn confirm(viewer: &str, code: &str, timeout: Duration) -> Result<bool> {
+    let mut child = Command::new(ui_binary()?)
+        .args(["confirm", "--viewer", viewer, "--code", code])
+        .args(["--timeout", &timeout.as_secs().to_string()])
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .context("Bestätigungsdialog konnte nicht gestartet werden")?;
+    // Etwas Puffer über das Dialog-Timeout hinaus.
+    let status = tokio::time::timeout(timeout + Duration::from_secs(5), child.wait())
+        .await
+        .context("Bestätigungsdialog reagiert nicht")??;
+    match status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        other => bail!("Bestätigungsdialog fehlgeschlagen (Exit-Code {other:?})"),
+    }
+}
+
+/// Ein laufendes Fenster (Sitzung oder ID-Fenster).
+pub struct Window {
+    child: Child,
+    stdin: Option<ChildStdin>,
+}
+
+impl Window {
+    fn spawn(args: &[&str], events: mpsc::UnboundedSender<UiEvent>) -> Result<Self> {
+        let mut child = Command::new(ui_binary()?)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .context("Fenster konnte nicht gestartet werden")?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().context("keine Ausgabe")?;
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let ev = match serde_json::from_str::<Line>(&line) {
+                    Ok(Line::Chat { text }) => UiEvent::Chat(text),
+                    Ok(Line::End) => UiEvent::EndSession,
+                    Ok(Line::NewOtp) => UiEvent::NewOtp,
+                    Ok(l @ (Line::GetConfig
+                    | Line::SetOptions { .. }
+                    | Line::SetPassword { .. }
+                    | Line::SetServer { .. }
+                    | Line::Claim { .. })) => UiEvent::Request(l),
+                    Ok(_) => continue,
+                    Err(e) => {
+                        debug!("remvia-ui: {e}: {line}");
+                        continue;
+                    }
+                };
+                if events.send(ev).is_err() {
+                    return;
+                }
+            }
+            let _ = events.send(UiEvent::Closed);
+        });
+        Ok(Self { child, stdin })
+    }
+
+    /// Sitzungsfenster mit Chat.
+    pub fn session(viewer: &str, events: mpsc::UnboundedSender<UiEvent>) -> Result<Self> {
+        Self::spawn(&["session", "--viewer", viewer], events)
+    }
+
+    /// Hauptfenster: ID, Einmal-Kennwort, Verbinden, Adressbuch, Einstellungen.
+    pub fn home(device_id: &str, events: mpsc::UnboundedSender<UiEvent>) -> Result<Self> {
+        Self::spawn(&["home", "--id", device_id], events)
+    }
+
+    async fn send(&mut self, line: &Line) {
+        let Some(stdin) = self.stdin.as_mut() else { return };
+        let Ok(mut json) = serde_json::to_string(line) else { return };
+        json.push('\n');
+        if let Err(e) = stdin.write_all(json.as_bytes()).await {
+            warn!("Fenster nicht erreichbar: {e}");
+            self.stdin = None;
+        }
+    }
+
+    pub async fn chat(&mut self, text: &str) {
+        self.send(&Line::Chat { text: text.to_string() }).await;
+    }
+
+    pub async fn set_otp(&mut self, password: &str) {
+        self.send(&Line::Otp { password: password.to_string() }).await;
+    }
+
+    pub async fn set_online(&mut self, online: bool) {
+        self.send(&Line::Status { online }).await;
+    }
+
+    pub async fn set_config(&mut self, config: UiConfig) {
+        self.send(&Line::Config(config)).await;
+    }
+
+    pub async fn result(&mut self, ok: bool, message: impl Into<String>) {
+        self.send(&Line::Result { ok, message: message.into() }).await;
+    }
+
+    /// Schließt das Fenster (stdin schließen, notfalls beenden).
+    pub async fn close(mut self) {
+        self.stdin = None;
+        if tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await.is_err() {
+            let _ = self.child.kill().await;
+        }
+    }
+}

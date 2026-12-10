@@ -18,6 +18,8 @@ use scap::{
 };
 use tracing::warn;
 
+use remvia_proto::MonitorInfo;
+
 use super::{RawFrame, ScreenCapture};
 use crate::convert::PixelLayout;
 
@@ -105,6 +107,18 @@ impl ScreenCapture for ScapCapture {
             Err(RecvTimeoutError::Timeout) => Ok(None),
             Err(RecvTimeoutError::Disconnected) => bail!("Bildschirmaufnahme beendet"),
         }
+    }
+
+    fn monitors(&self) -> Vec<MonitorInfo> {
+        vec![MonitorInfo { index: 0, name: "Hauptbildschirm".into(), width: 0, height: 0, x: 0, y: 0 }]
+    }
+
+    fn current_monitor(&self) -> u32 {
+        0
+    }
+
+    fn select_monitor(&mut self, _index: u32) -> Result<()> {
+        bail!("Monitorwechsel wird unter Windows/macOS noch nicht unterstützt")
     }
 }
 

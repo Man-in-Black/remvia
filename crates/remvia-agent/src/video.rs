@@ -16,7 +16,7 @@ use std::{
 use anyhow::Result;
 use bytes::Bytes;
 use tokio::sync::mpsc;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 use crate::{
     convert::to_i420,
@@ -41,6 +41,32 @@ pub struct VideoSettings {
     pub control: bool,
 }
 
+/// Befehle an die laufende Pipeline.
+pub enum VideoCommand {
+    SelectMonitor(u32),
+    /// Bildrate und Bitrate ändern (Werte bereits begrenzt).
+    SetQuality { fps: u32, bitrate_kbps: u32 },
+}
+
+/// Meldungen der Pipeline.
+pub enum VideoEvent {
+    /// Aufnahme läuft; verfügbare Bildschirme und der aktuelle.
+    Ready { monitors: Vec<remvia_proto::MonitorInfo>, current: u32 },
+    MonitorChanged(u32),
+    /// Aufnahme fehlgeschlagen oder beendet.
+    Failed(String),
+}
+
+pub struct Channels {
+    pub frames: mpsc::Sender<EncodedFrame>,
+    pub input: crate::capture::InputReceiver,
+    pub commands: std::sync::mpsc::Receiver<VideoCommand>,
+    pub events: mpsc::UnboundedSender<VideoEvent>,
+    /// Wird gesetzt, wenn das nächste Bild ein Schlüsselbild sein muss
+    /// (Bild verworfen oder vom Viewer angefordert).
+    pub keyframe: Arc<AtomicBool>,
+}
+
 pub struct EncodedFrame {
     pub data: Bytes,
     pub duration: Duration,
@@ -53,25 +79,34 @@ pub struct VideoPipeline {
 }
 
 impl VideoPipeline {
-    pub fn start(
-        settings: VideoSettings,
-        tx: mpsc::Sender<EncodedFrame>,
-        input: crate::capture::InputReceiver,
-    ) -> Self {
+    pub fn start(settings: VideoSettings, ch: Channels) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
         let thread = std::thread::Builder::new()
             .name("remvia-video".into())
             .spawn(move || {
+                let events = ch.events.clone();
                 let res = match settings.source {
                     SourceKind::TestPattern => {
-                        drop(input);
-                        run_test_pattern(settings, &tx, &stop2)
+                        drop(ch.input);
+                        let _ = ch.events.send(VideoEvent::Ready {
+                            monitors: vec![remvia_proto::MonitorInfo {
+                                index: 0,
+                                name: "Testbild".into(),
+                                width: 1280,
+                                height: 720,
+                                x: 0,
+                                y: 0,
+                            }],
+                            current: 0,
+                        });
+                        run_test_pattern(settings, &ch.frames, ch.keyframe.clone(), &stop2)
                     }
-                    SourceKind::Screen => run_screen(settings, &tx, &stop2, input),
+                    SourceKind::Screen => run_screen(settings, ch, &stop2),
                 };
                 if let Err(e) = res {
                     error!("Video-Pipeline beendet: {e:#}");
+                    let _ = events.send(VideoEvent::Failed(format!("{e:#}")));
                 }
             })
             .expect("Video-Thread starten");
@@ -96,6 +131,7 @@ impl Drop for VideoPipeline {
 struct Sink<'a> {
     settings: VideoSettings,
     tx: &'a mpsc::Sender<EncodedFrame>,
+    keyframe: Arc<AtomicBool>,
     encoder: Option<Vp8Encoder>,
     started: Instant,
     last: Option<Instant>,
@@ -103,10 +139,11 @@ struct Sink<'a> {
 }
 
 impl<'a> Sink<'a> {
-    fn new(settings: VideoSettings, tx: &'a mpsc::Sender<EncodedFrame>) -> Self {
+    fn new(settings: VideoSettings, tx: &'a mpsc::Sender<EncodedFrame>, keyframe: Arc<AtomicBool>) -> Self {
         Self {
             settings,
             tx,
+            keyframe,
             encoder: None,
             started: Instant::now(),
             last: None,
@@ -139,15 +176,26 @@ impl<'a> Sink<'a> {
         self.last = Some(now);
         let pts = (now - self.started).as_millis() as i64;
 
-        for data in enc.encode(i420, pts, needs_new)? {
+        let force_key = needs_new | self.keyframe.swap(false, Ordering::Relaxed);
+        for data in enc.encode(i420, pts, force_key)? {
             match self.tx.try_send(EncodedFrame { data, duration }) {
                 Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(_)) => debug!("Bild verworfen (Netz zu langsam)"),
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    debug!("Bild verworfen (Netz zu langsam)");
+                    self.keyframe.store(true, Ordering::Relaxed);
+                }
                 Err(mpsc::error::TrySendError::Closed(_)) => return Ok(false),
             }
         }
         self.frames += 1;
         Ok(true)
+    }
+
+    /// Neue Qualität; der Encoder wird beim nächsten Bild neu angelegt.
+    fn set_quality(&mut self, fps: u32, bitrate_kbps: u32) {
+        self.settings.fps = fps;
+        self.settings.bitrate_kbps = bitrate_kbps;
+        self.encoder = None;
     }
 }
 
@@ -156,11 +204,12 @@ impl<'a> Sink<'a> {
 fn run_test_pattern(
     settings: VideoSettings,
     tx: &mpsc::Sender<EncodedFrame>,
+    keyframe: Arc<AtomicBool>,
     stop: &AtomicBool,
 ) -> Result<()> {
     const W: usize = 1280;
     const H: usize = 720;
-    let mut sink = Sink::new(settings, tx);
+    let mut sink = Sink::new(settings, tx, keyframe);
     let mut i420 = vec![0u8; W * H * 3 / 2];
     let frame_time = Duration::from_secs(1) / settings.fps.max(1);
     let mut next = Instant::now();
@@ -202,22 +251,37 @@ fn draw_test_pattern(buf: &mut [u8], w: usize, h: usize, t: usize) {
 
 // ------------------------------------------------------------------ Bildschirm
 
-fn run_screen(
-    settings: VideoSettings,
-    tx: &mpsc::Sender<EncodedFrame>,
-    stop: &AtomicBool,
-    input: crate::capture::InputReceiver,
-) -> Result<()> {
-    let mut capture = crate::capture::open(settings.fps, input, settings.control)?;
+fn run_screen(settings: VideoSettings, ch: Channels, stop: &AtomicBool) -> Result<()> {
+    let mut capture = crate::capture::open(settings.fps, ch.input, settings.control)?;
     info!("Bildschirmaufnahme gestartet");
+    let _ = ch.events.send(VideoEvent::Ready {
+        monitors: capture.monitors(),
+        current: capture.current_monitor(),
+    });
 
-    let mut sink = Sink::new(settings, tx);
+    let mut sink = Sink::new(settings, &ch.frames, ch.keyframe.clone());
     let mut i420 = Vec::new();
     let mut dims: Option<(usize, usize)> = None;
-    let min_interval = Duration::from_secs(1) / settings.fps.max(1);
+    let mut min_interval = Duration::from_secs(1) / settings.fps.max(1);
     let mut last_sent: Option<Instant> = None;
 
     while !stop.load(Ordering::Relaxed) {
+        while let Ok(cmd) = ch.commands.try_recv() {
+            match cmd {
+                VideoCommand::SelectMonitor(i) => match capture.select_monitor(i) {
+                    Ok(()) => {
+                        dims = None;
+                        last_sent = None;
+                        let _ = ch.events.send(VideoEvent::MonitorChanged(i));
+                    }
+                    Err(e) => warn!("Monitorwechsel: {e:#}"),
+                },
+                VideoCommand::SetQuality { fps, bitrate_kbps } => {
+                    sink.set_quality(fps, bitrate_kbps);
+                    min_interval = Duration::from_secs(1) / fps.max(1);
+                }
+            }
+        }
         // Bei unverändertem Bildschirm kommen keine Bilder. Dann jede Sekunde
         // das letzte Bild erneut senden, damit der Stream nicht einschläft.
         let frame = match capture.next_frame(Duration::from_secs(1))? {

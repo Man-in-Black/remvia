@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Client anmelden</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar"></header>
+  <main class="home narrow">
+    <section class="card">
+      <h2>Remvia-Client anmelden</h2>
+      <p class="hint">Bestätigen Sie nur Codes, die Ihr eigener Remvia-Client gerade anzeigt.</p>
+      <form id="link-form" class="connect">
+        <label class="field"><span>Code aus dem Client</span><input id="code" autocomplete="off" required placeholder="ABCD-EFGH"></label>
+        <p id="label" class="hint" hidden></p>
+        <button type="submit" id="approve">Client zulassen</button>
+      </form>
+      <p id="done" class="ok-text" hidden>Der Client ist angemeldet. Sie können dieses Fenster schließen.</p>
+    </section>
+  </main>
+  <script type="module" src="link.js"></script>
+</body>
+</html>

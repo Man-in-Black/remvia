@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Verwaltung</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar"></header>
+  <main class="home wide">
+    <nav class="tabs" role="tablist">
+      <button type="button" class="tab" data-tab="settings">Einstellungen</button>
+      <button type="button" class="tab" data-tab="users">Benutzer</button>
+      <button type="button" class="tab" data-tab="devices">Geräte</button>
+      <button type="button" class="tab" data-tab="audit">Protokoll</button>
+    </nav>
+
+    <section class="card" id="tab-settings" hidden>
+      <h2>Einstellungen</h2>
+      <p class="hint">Werte gelten sofort. Rangfolge: <strong>hier gesetzt</strong> &gt; <strong>.env/Umgebung</strong> &gt; Standard.
+        „Zurücksetzen“ entfernt den hier gesetzten Wert.</p>
+      <div id="settings"></div>
+      <h3>Nur beim Start (.env / Kommandozeile)</h3>
+      <dl class="kv" id="startup"></dl>
+    </section>
+
+    <section class="card" id="tab-users" hidden>
+      <h2>Benutzer</h2>
+      <div class="table-wrap"><table class="table" id="users"></table></div>
+      <h3>Benutzer anlegen</h3>
+      <form id="user-form" class="grid-form">
+        <label class="field"><span>Benutzername</span><input id="u-name" required></label>
+        <label class="field"><span>Anzeigename</span><input id="u-display"></label>
+        <label class="field"><span>E-Mail</span><input id="u-email" type="email"></label>
+        <label class="field"><span>Kennwort (mind. 10 Zeichen)</span><input id="u-pass" type="password" autocomplete="new-password" required minlength="10"></label>
+        <label class="toggle span-2"><input type="checkbox" id="u-admin"> Administrator</label>
+        <div class="actions span-2"><button type="submit">Anlegen</button></div>
+      </form>
+      <p class="hint">Neue lokale Benutzer richten die Zwei-Faktor-Anmeldung beim ersten Login ein (falls Pflicht).</p>
+    </section>
+
+    <section class="card" id="tab-devices" hidden>
+      <h2>Geräte</h2>
+      <p class="hint">Jedes Gerät weist sich mit einem eigenen Schlüssel aus. „Vergessen“ setzt den Schlüssel zurück, z. B. nach einer Neuinstallation.</p>
+      <div class="table-wrap"><table class="table" id="devices"></table></div>
+    </section>
+
+    <section class="card" id="tab-audit" hidden>
+      <div class="card-head">
+        <h2>Protokoll</h2>
+        <button type="button" class="ghost" id="audit-reload">Aktualisieren</button>
+      </div>
+      <div class="table-wrap"><table class="table" id="audit"></table></div>
+    </section>
+  </main>
+  <script type="module" src="admin.js"></script>
+</body>
+</html>

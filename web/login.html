@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Anmelden</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar"></header>
+  <main class="home narrow">
+    <section class="card" id="step-login">
+      <h2 id="login-title">Anmelden</h2>
+      <p id="login-error" class="error" hidden></p>
+
+      <form id="setup-form" class="connect" hidden>
+        <p class="hint">Erste Einrichtung: Legen Sie das Administratorkonto an. Das Einrichtungs-Token steht im Server-Log.</p>
+        <label class="field"><span>Einrichtungs-Token</span><input id="setup-token" autocomplete="off" required></label>
+        <label class="field"><span>Benutzername</span><input id="setup-user" autocomplete="username" required></label>
+        <label class="field"><span>Kennwort (mind. 10 Zeichen)</span><input id="setup-pass" type="password" autocomplete="new-password" required minlength="10"></label>
+        <label class="field"><span>Kennwort wiederholen</span><input id="setup-pass2" type="password" autocomplete="new-password" required></label>
+        <button type="submit">Konto anlegen</button>
+      </form>
+
+      <form id="login-form" class="connect" hidden>
+        <label class="field"><span>Benutzername</span><input id="username" autocomplete="username" required></label>
+        <label class="field"><span>Kennwort</span><input id="password" type="password" autocomplete="current-password" required></label>
+        <button type="submit">Anmelden</button>
+      </form>
+      <div id="oidc-box" class="oidc" hidden>
+        <div class="divider" id="oidc-divider"><span>oder</span></div>
+        <a id="oidc-button" class="button secondary" href="/auth/oidc/start">Mit SSO anmelden</a>
+      </div>
+    </section>
+
+    <section class="card" id="step-totp" hidden>
+      <h2>Bestätigungscode</h2>
+      <form id="totp-form" class="connect">
+        <label class="field">
+          <span>6-stelliger Code aus der Authenticator-App oder ein Wiederherstellungscode</span>
+          <input id="totp-code" inputmode="numeric" autocomplete="one-time-code" required>
+        </label>
+        <button type="submit">Bestätigen</button>
+      </form>
+    </section>
+
+    <section class="card" id="step-setup" hidden>
+      <h2>Zwei-Faktor-Anmeldung einrichten</h2>
+      <p class="hint">Scannen Sie den QR-Code mit einer Authenticator-App (z. B. Aegis, 2FAS, Google Authenticator, Authentik) und geben Sie den angezeigten Code ein.</p>
+      <div class="qr" id="qr"></div>
+      <p class="hint">Manuell: <code id="totp-secret"></code></p>
+      <form id="enable-form" class="connect">
+        <label class="field"><span>Code</span><input id="enable-code" inputmode="numeric" autocomplete="one-time-code" required></label>
+        <button type="submit">Aktivieren</button>
+      </form>
+    </section>
+
+    <section class="card" id="step-codes" hidden>
+      <h2>Wiederherstellungscodes</h2>
+      <p class="hint">Bewahren Sie diese Codes sicher auf. Jeder Code funktioniert einmal, falls Sie keinen Zugriff auf die Authenticator-App haben.</p>
+      <ul class="codes" id="codes"></ul>
+      <button id="codes-done" type="button">Gespeichert – weiter</button>
+    </section>
+  </main>
+  <script type="module" src="login.js"></script>
+</body>
+</html>

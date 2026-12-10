@@ -3,56 +3,92 @@
 ## Überblick
 
 ```
- ┌────────────────┐        WebSocket (Signaling)        ┌────────────────┐
- │  remvia-agent  │ ◄──────────────────────────────────► │ remvia-server  │
- │ (Win/Linux/Mac)│                                      │  Signaling,    │
- └───────┬────────┘                                      │  API, Web-UI   │
-         │                                               └───────┬────────┘
-         │   WebRTC (DTLS/SRTP, E2E)                             │ WebSocket
-         │   Video-Track + DataChannel "input"                   │ (Signaling)
-         │                                               ┌───────┴────────┐
-         └──────────── direkt (P2P) oder via TURN ──────►│ Browser-Viewer │
-                                                         └────────────────┘
+ ┌────────────────────────┐    WebSocket /ws/agent     ┌──────────────────┐
+ │ remvia-agent           │ ◄────────────────────────► │ remvia-server    │
+ │  + remvia-ui (Fenster) │   (Ed25519-Identität)      │  Signaling,Relay │
+ └───────┬────────────────┘                            │  Konten, Web, DB │
+         │  WebRTC (DTLS/SRTP) direkt                  └────────┬─────────┘
+         │  oder Relay über den Server                          │ /ws/viewer
+         │  oder direkt im LAN (TCP 21118)                      │
+         └──────────────────────────────────────────► ┌─────────┴────────┐
+                                                      │ Viewer: Browser  │
+                                                      │ oder remvia-ui   │
+                                                      └──────────────────┘
 ```
 
-- **Server** sieht nur Signaling (SDP, ICE-Kandidaten). Bild und Eingaben laufen per WebRTC direkt zwischen Agent und Viewer, Ende-zu-Ende verschlüsselt.
-- Wenn kein direkter Weg möglich ist (symmetrisches NAT, strenge Firewalls), läuft der Verkehr über einen **TURN-Relay** (coturn). Auch dann bleibt er verschlüsselt.
+- Der **Server** sieht nur Signaling (SDP, ICE) bzw. beim Relay verschlüsselte Rahmen.
+- **Verbindungswege:**
+  1. WebRTC P2P.
+  2. WebRTC über TURN, falls konfiguriert.
+  3. Relay über den Signaling-WebSocket. Dorthin wird automatisch gewechselt, wenn nach 10 s keine ICE-Verbindung steht.
+  4. Direkt im LAN, ohne Server.
 
 ## Komponenten
 
-### remvia-agent (Rust)
-- **Capture** (`src/capture/`), je Plattform:
-  - Windows: DXGI Desktop Duplication
-  - Linux: xdg-desktop-portal (ScreenCast) + PipeWire, für Wayland und X11.
-    Das Restore-Token liegt in `~/.config/remvia/screencast-restore-token`;
-    damit muss die Freigabe nur einmal am Gerät bestätigt werden.
-  - macOS: ScreenCaptureKit
-- **Encoding**: VP8 (libvpx) bzw. H.264 (openh264 / Hardware-Encoder) – später AV1.
-- **Input** (`src/input/`): Windows `SendInput`, macOS `CGEvent`, Linux XTest bzw. `uinput` / RemoteDesktop-Portal.
-- **Dienst**: Windows-Service mit Helper-Prozess in der Benutzersitzung, systemd-Unit unter Linux, LaunchDaemon/LaunchAgent unter macOS.
+### remvia-agent
+- **Capture** (`src/capture/`)
+  - Linux: xdg-desktop-portal (RemoteDesktop + ScreenCast) + PipeWire, mehrere Monitore. „Alle Monitore“ setzt die Bilder zu einer Leinwand zusammen (`composite.rs`); Mauspositionen werden auf den richtigen Monitor zurückgerechnet.
+  - Windows/macOS: scap, nur Bild.
+- **Encoding:** VP8 (libvpx), Echtzeit, Bildschirminhalte, Schlüsselbild auf Anforderung.
+- **Sitzung** (`session.rs`): ein Akteur je Sitzung. Der Transport ist über `link.rs` abstrahiert (WebRTC oder Relay).
+- **Zugang** (`access.rs`): dauerhaftes Kennwort, Einmal-Kennwort, Bestätigung, Sperre nach Fehlversuchen. Die Konfiguration ist zur Laufzeit änderbar; das Hauptfenster ändert sie über den Agent.
+- **LAN** (`lan.rs`): optionaler Mini-Server mit dem `/ws/viewer`-Protokoll für genau dieses Gerät, Gerätesuche per UDP.
 
-### remvia-server (Rust, axum)
-- WebSocket-Endpunkte `/ws/agent` und `/ws/viewer`.
-- Hält die Liste verbundener Agents und leitet Signaling-Nachrichten innerhalb einer Session weiter.
-- Liefert `web/` als statische Dateien aus.
-- Später: REST-API, Benutzer/Rollen, OIDC-Login, 2FA, Audit-Log, Datenbank (PostgreSQL oder SQLite).
+### remvia-ui
+- **`home`:** Hauptfenster mit den Reitern Dieses Gerät, Verbinden, Adressbuch und Einstellungen. Spricht mit dem Agent über JSON-Zeilen auf stdin/stdout (`UiLine`) und mit dem Server per HTTP (Client-Login, Adressbuch).
+- **`view`:** nativer Viewer.
+  - Netzwerk: WebRTC-Empfang (VP8-Depacketizer, libvpx-Decoder) bzw. Relay.
+  - Bedienung: egui-Eingaben → `InputEvent`.
+  - Funktionen: Toolbar wie im Web, Dateien direkt auf die Platte.
+- **`confirm`, `session`:** Dialoge auf dem Gerät.
+- **Speicher:** `~/.config/remvia/client.json` mit API-Token, zuletzt verbundenen Geräten und gemerkten Schlüsseln.
 
-### remvia-proto
-Gemeinsame Typen, als JSON serialisiert (Feld `type` als Diskriminator). Siehe `crates/remvia-proto/src/lib.rs`.
+### remvia-server
+- `hub.rs`: verbundene Agents, Sitzungen, Weiterleitung (JSON und Relay-Binärrahmen mit Gegendruck).
+- `db.rs`: SQLite (Benutzer, Sitzungen, Geräte, Adressbuch, Protokoll, Einstellungen).
+- `settings.rs`: Rangfolge Oberfläche (DB) > `.env`/Umgebung > Standard, wirkt sofort.
+- `accounts.rs`: Argon2id, TOTP (RFC 6238), Wiederherstellungscodes, Login-Bremse.
+- `oidc.rs`: Authorization Code + PKCE (z. B. Authentik), Gruppen aus dem ID-Token.
+- `api.rs`: REST-API, CSRF-Schutz (Origin), Sicherheits-Header, Client-Login per Gerätecode.
+
+### remvia-core / remvia-proto
+- `remvia-core`:
+  - Anmelde-Krypto: PBKDF2, HMAC, Sicherheitscode.
+  - Relay-Verschlüsselung: ECDH P-256, HKDF-SHA256, AES-256-GCM mit impliziten Zählern; Video-Teilung in Rahmen.
+- `remvia-proto`: alle Nachrichtentypen (JSON, Feld `type`).
 
 ## Verbindungsablauf
 
-1. Agent verbindet sich mit `/ws/agent` und sendet `hello` (Geräte-ID, Hostname, OS).
-2. Viewer verbindet sich mit `/ws/viewer` und sendet `connect { device_id }`.
-3. Server erzeugt eine `session_id` und schickt `session_request` an den Agent.
-4. Agent erstellt das WebRTC-Offer (Video-Track + DataChannel `input`) und sendet `offer`.
-5. Server leitet `offer` an den Viewer weiter, der mit `answer` antwortet.
-6. Beide Seiten tauschen `ice_candidate` aus, bis die Verbindung steht.
-7. Viewer schickt Maus-/Tastatur-Events als `InputEvent` über den DataChannel.
+1. Der Agent verbindet sich mit `/ws/agent` und sendet `hello`: Geräte-ID und öffentlicher Ed25519-Schlüssel.
+2. Der Server antwortet mit `challenge`, der Agent mit `proof` (Signatur).
+3. Der Server prüft den Schlüssel: Beim ersten Kontakt merkt er ihn sich, danach muss er übereinstimmen. Erst dann folgt `welcome`.
+4. Der Viewer sendet `connect { device_id, relay_key? }`. Ohne Konto ist das nur erlaubt, wenn „Verbinden nur mit Konto“ aus ist.
+5. Der Server schickt `session_request` an den Agent.
+6. **WebRTC:** Der Agent erstellt ein Offer mit Video-Track und den DataChannels `input`, `control` und `files`. Viewer und Agent tauschen Answer und ICE-Kandidaten aus.
+7. **Relay:** Der Agent antwortet mit `relay_accept { key }`. Danach laufen Binärrahmen `[Sitzungs-ID 36 B][AES-GCM(Art + Daten)]` über beide WebSockets.
+8. Der Agent sendet `auth_challenge`, der Viewer meldet sich an (siehe unten). Erst danach starten Aufnahme und Eingaben.
 
-## Sicherheitsprinzipien
+## Kanäle
 
-- Server hat **keinen Zugriff** auf Bild- oder Eingabedaten (E2E über DTLS).
-- Agents authentifizieren sich mit einem eigenen Schlüsselpaar (geplant: Etappe 3).
-- Beaufsichtigte Sitzungen nur nach Bestätigung am Gerät, unbeaufsichtigte nur für berechtigte Benutzer.
-- Jede Sitzung wird im Audit-Log festgehalten.
+| Kanal / Relay-Art | Inhalt |
+|---|---|
+| `input` / 2 | Maus und Tastatur (`InputEvent`), nur nach Anmeldung ausgeführt |
+| `control` / 1 | Anmeldung, Sitzungsinfo, Monitore, Qualität, Zwischenablage, Chat, Dateiliste |
+| `files` / 3+4 | `FileMessage` als Text, Inhalt in Blöcken (16 KiB) |
+| Video-Track / 5 | VP8; Relay: in Teilen ≤ 60 KiB, Flag für Schlüsselbild |
+| – / 6 | Schlüsselbild anfordern |
+
+## Anmeldung am Gerät
+
+1. Der Agent sendet `auth_challenge` mit Nonce, Salt, Iterationen und den erlaubten Verfahren.
+2. **Kennwort:** Der Viewer schickt `HMAC-SHA256(PBKDF2-SHA256(kennwort, salt, 600 000), "remvia-auth-v1|nonce|fp_agent|fp_viewer")`.
+3. **Bestätigung:** Beide Seiten zeigen `SHA-256("remvia-sas-v1|fp_agent|fp_viewer")` als 6 Ziffern.
+
+`fp_*` sind die DTLS-Fingerabdrücke aus den SDPs, beim Relay `"RELAY " + SHA-256(ECDH-Schlüssel)`. Ein Server, der sich als Man-in-the-Middle einklinkt, erzeugt auf beiden Seiten unterschiedliche Werte.
+
+## Konten (Server)
+
+- **Lokale Konten:** Argon2id + TOTP-Pflicht (abschaltbar) + 10 Wiederherstellungscodes. Sitzungs-Cookie mit HttpOnly, SameSite=Lax und Secure bei HTTPS.
+- **OIDC:** Konten automatisch anlegen oder vorhandene per E-Mail bzw. Benutzername verknüpfen. Admin-Rolle über eine Gruppe.
+- **Client-Login:** Der Client fordert einen Gerätecode an, der Benutzer bestätigt im Browser (`/link.html`), der Client erhält ein API-Token (Bearer, 90 Tage). Danach ordnet er das Gerät seinem Konto zu (`claim`).
+- **Sichtbarkeit:** Ohne Konto gibt es keine Geräteliste. Benutzer sehen eigene Geräte und ihr Adressbuch, Admins alle Geräte.

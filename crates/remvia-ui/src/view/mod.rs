@@ -1,0 +1,1010 @@
+//! Nativer Viewer: dieselben Funktionen wie die Web-App – Bild, Maus und
+//! Tastatur, Monitore (inkl. „Alle“), Sondertasten, Qualität,
+//! Zwischenablage, Dateien, Chat – per WebRTC oder Relay.
+
+mod decode;
+mod keys;
+pub mod net;
+
+use std::{
+    collections::HashSet,
+    fs::File,
+    io::{BufWriter, Read, Write},
+    path::PathBuf,
+    sync::{mpsc as stdmpsc, Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use eframe::egui::{self, Color32, RichText};
+use remvia_core::auth::{derive_key, password_response, security_code};
+use remvia_proto::{
+    auth_message, AgentControl, DirEntry, FileMessage, InputEvent, MonitorInfo, MouseButton, ViewerControl,
+    ALL_MONITORS, FILE_CHUNK_SIZE,
+};
+
+use crate::store::{self, Store};
+use net::{FileOut, NetCmd, NetEvent};
+
+pub struct Options {
+    pub server: String,
+    pub token: Option<String>,
+    pub device_id: String,
+    pub relay: bool,
+    pub password: Option<String>,
+    pub title: Option<String>,
+}
+
+pub fn run(opts: Options) -> i32 {
+    let native = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_app_id("remvia-viewer")
+            .with_title(format!("Remvia – {}", store::format_id(&opts.device_id)))
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([480.0, 320.0]),
+        ..Default::default()
+    };
+    let res = eframe::run_native("remvia-viewer", native, Box::new(move |cc| Ok(Box::new(Viewer::new(cc, opts)))));
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("Viewer konnte nicht gestartet werden: {e}");
+            2
+        }
+    }
+}
+
+// ------------------------------------------------------------------ Zustand
+
+#[derive(PartialEq)]
+enum Auth {
+    /// Warte auf die Challenge des Geräts.
+    Waiting,
+    /// Kennwort eingeben (mit optionalem Hinweis).
+    Password(Option<String>),
+    Checking,
+    Confirming,
+    Done,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Panel {
+    None,
+    Chat,
+    Files,
+}
+
+struct Challenge {
+    nonce: String,
+    salt: Option<String>,
+    iterations: u32,
+    password: bool,
+    confirm: bool,
+}
+
+struct Download {
+    id: u32,
+    name: String,
+    path: PathBuf,
+    out: BufWriter<File>,
+    size: u64,
+    received: u64,
+}
+
+struct Transfer {
+    text: String,
+    progress: Option<f32>,
+    error: bool,
+}
+
+struct SessionInfo {
+    monitors: Vec<MonitorInfo>,
+    monitor: u32,
+    control: bool,
+    clipboard: bool,
+    files: bool,
+}
+
+const QUALITY: [(&str, u32, u32); 3] = [("Ausgewogen", 30, 4000), ("Beste Qualität", 30, 10000), ("Niedrige Bandbreite", 15, 800)];
+const COMBOS: [(&str, &[&str]); 6] = [
+    ("Strg+Alt+Entf", &["ControlLeft", "AltLeft", "Delete"]),
+    ("Super / Windows", &["MetaLeft"]),
+    ("Alt+Tab", &["AltLeft", "Tab"]),
+    ("Alt+F4", &["AltLeft", "F4"]),
+    ("Strg+Esc", &["ControlLeft", "Escape"]),
+    ("Druck", &["PrintScreen"]),
+];
+
+pub struct Viewer {
+    ctx: egui::Context,
+    opts: Options,
+    store: Store,
+    net: net::Handle,
+    events: stdmpsc::Receiver<NetEvent>,
+    // Video
+    video_tx: stdmpsc::SyncSender<(bytes::Bytes, bool)>,
+    frame: Arc<Mutex<Option<decode::Rgba>>>,
+    texture: Option<egui::TextureHandle>,
+    image_size: [usize; 2],
+    fps_frames: u32,
+    fps: u32,
+    fps_t: Instant,
+    // Sitzung
+    hostname: String,
+    status: String,
+    closed: Option<String>,
+    fingerprints: Option<(String, String)>,
+    secure_how: &'static str,
+    code: String,
+    challenge: Option<Challenge>,
+    auth: Auth,
+    password: String,
+    remember: bool,
+    /// Kennwort, dessen Schlüssel nach erfolgreicher Anmeldung gemerkt wird.
+    pending_key: Option<(String, u32, [u8; 32])>,
+    key_rx: stdmpsc::Receiver<(String, u32, [u8; 32])>,
+    key_tx: stdmpsc::Sender<(String, u32, [u8; 32])>,
+    info: Option<SessionInfo>,
+    quality: usize,
+    // Eingaben
+    capture: bool,
+    pressed: HashSet<&'static str>,
+    mods: [bool; 4],
+    last_pos: Option<(f32, f32)>,
+    // Zwischenablage
+    clip_sync: bool,
+    clipboard: Option<arboard::Clipboard>,
+    clip_last: Option<String>,
+    clip_check: Instant,
+    // Seitenleiste
+    panel: Panel,
+    chat: Vec<(bool, String)>,
+    chat_input: String,
+    unread: usize,
+    dir: Option<(String, Option<String>, Vec<DirEntry>)>,
+    upload_path: String,
+    download: Option<Download>,
+    transfers: Vec<Transfer>,
+    next_id: u32,
+    uploads: Arc<Mutex<Vec<(u32, String)>>>,
+}
+
+impl Viewer {
+    fn new(cc: &eframe::CreationContext<'_>, opts: Options) -> Self {
+        let ctx = cc.egui_ctx.clone();
+        let (ev_tx, events) = stdmpsc::channel();
+        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx.request_repaint());
+        let net = net::start(
+            net::Params {
+                server: opts.server.clone(),
+                token: opts.token.clone(),
+                device_id: opts.device_id.clone(),
+                relay: opts.relay,
+            },
+            ev_tx,
+            notify.clone(),
+        );
+
+        // Decoder-Thread
+        let (video_tx, video_rx) = stdmpsc::sync_channel::<(bytes::Bytes, bool)>(8);
+        let frame = Arc::new(Mutex::new(None));
+        {
+            let frame = frame.clone();
+            let cmds = net.cmds.clone();
+            let notify = notify.clone();
+            std::thread::Builder::new()
+                .name("remvia-decode".into())
+                .spawn(move || {
+                    let mut dec = match decode::Vp8Decoder::new() {
+                        Ok(d) => d,
+                        Err(e) => return eprintln!("{e:#}"),
+                    };
+                    let mut need_key = true;
+                    while let Ok((data, key)) = video_rx.recv() {
+                        if need_key && !key {
+                            let _ = cmds.send(NetCmd::KeyframeRequest);
+                            continue;
+                        }
+                        match dec.decode(&data) {
+                            Ok(Some(img)) => {
+                                need_key = false;
+                                *frame.lock().unwrap() = Some(img);
+                                notify();
+                            }
+                            Ok(None) => {}
+                            Err(_) => {
+                                need_key = true;
+                                let _ = cmds.send(NetCmd::KeyframeRequest);
+                            }
+                        }
+                    }
+                })
+                .expect("Decoder-Thread");
+        }
+
+        let store = Store::load();
+        let (key_tx, key_rx) = stdmpsc::channel();
+        Self {
+            ctx: cc.egui_ctx.clone(),
+            remember: true,
+            quality: 0,
+            hostname: opts.title.clone().unwrap_or_default(),
+            opts,
+            store,
+            net,
+            events,
+            video_tx,
+            frame,
+            texture: None,
+            image_size: [0, 0],
+            fps_frames: 0,
+            fps: 0,
+            fps_t: Instant::now(),
+            status: "Verbinde …".into(),
+            closed: None,
+            fingerprints: None,
+            secure_how: "",
+            code: String::new(),
+            challenge: None,
+            auth: Auth::Waiting,
+            password: String::new(),
+            pending_key: None,
+            key_rx,
+            key_tx,
+            info: None,
+            capture: true,
+            pressed: HashSet::new(),
+            mods: [false; 4],
+            last_pos: None,
+            clip_sync: false,
+            clipboard: arboard::Clipboard::new().ok(),
+            clip_last: None,
+            clip_check: Instant::now(),
+            panel: Panel::None,
+            chat: vec![],
+            chat_input: String::new(),
+            unread: 0,
+            dir: None,
+            upload_path: String::new(),
+            download: None,
+            transfers: vec![],
+            next_id: 1,
+            uploads: Arc::new(Mutex::new(vec![])),
+        }
+    }
+
+    fn ctrl(&self, msg: &ViewerControl) {
+        if let Ok(t) = serde_json::to_string(msg) {
+            let _ = self.net.cmds.send(NetCmd::Control(t));
+        }
+    }
+
+    fn input(&self, ev: &InputEvent) {
+        if self.auth != Auth::Done || !self.info.as_ref().is_some_and(|i| i.control) {
+            return;
+        }
+        if let Ok(t) = serde_json::to_string(ev) {
+            let _ = self.net.cmds.send(NetCmd::Input(t));
+        }
+    }
+
+    fn key(&mut self, code: &'static str, down: bool) {
+        if down {
+            self.pressed.insert(code);
+        } else if !self.pressed.remove(code) {
+            return;
+        }
+        self.input(&InputEvent::Key { code: code.into(), down });
+    }
+
+    fn release_all(&mut self) {
+        for code in std::mem::take(&mut self.pressed) {
+            self.input(&InputEvent::Key { code: code.into(), down: false });
+        }
+        self.mods = [false; 4];
+    }
+
+    fn viewer_name(&self) -> String {
+        let n = self.store.viewer_name.trim();
+        if !n.is_empty() {
+            return n.to_string();
+        }
+        self.store.username.clone().unwrap_or_else(|| "Techniker".into())
+    }
+
+    // -------------------------------------------------------------- Netzwerk-Ereignisse
+
+    fn poll_events(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.events.try_recv() {
+            match ev {
+                NetEvent::Status(s) => self.status = s,
+                NetEvent::Started { hostname } => {
+                    self.hostname = hostname;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+                        "Remvia – {} ({})",
+                        self.hostname,
+                        store::format_id(&self.opts.device_id)
+                    )));
+                }
+                NetEvent::Secure { agent_fp, viewer_fp, how } => {
+                    self.code = security_code(&agent_fp, &viewer_fp);
+                    self.fingerprints = Some((agent_fp, viewer_fp));
+                    self.secure_how = how;
+                    self.status = "Anmeldung …".into();
+                }
+                NetEvent::Control(m) => self.on_control(m, ctx),
+                NetEvent::FileText(m) => self.on_file_text(m),
+                NetEvent::FileData(d) => self.on_file_data(&d),
+                NetEvent::Video { data, keyframe } => {
+                    if self.video_tx.try_send((data, keyframe)).is_err() {
+                        let _ = self.net.cmds.send(NetCmd::KeyframeRequest);
+                    }
+                }
+                NetEvent::Closed(reason) => {
+                    eprintln!("[viewer] Sitzung beendet: {reason}");
+                    self.release_all();
+                    self.closed = Some(reason);
+                }
+            }
+        }
+        // Schlüssel aus der Kennwort-Ableitung (Hintergrund-Thread)
+        while let Ok((salt, iterations, key)) = self.key_rx.try_recv() {
+            self.send_password_key(&salt, iterations, key);
+        }
+    }
+
+    fn on_control(&mut self, msg: AgentControl, ctx: &egui::Context) {
+        match msg {
+            AgentControl::AuthChallenge { nonce, salt, iterations, password, confirm } => {
+                self.challenge = Some(Challenge { nonce, salt, iterations, password, confirm });
+                self.begin_auth();
+            }
+            AgentControl::AuthResult { ok: true, .. } => {
+                self.auth = Auth::Done;
+                self.status = "Warte auf Bild …".into();
+                if let Some((salt, iterations, key)) = self.pending_key.take() {
+                    if self.remember {
+                        self.store.keys.insert(
+                            self.opts.device_id.clone(),
+                            store::SavedKey { salt, iterations, key: hex::encode(key) },
+                        );
+                    }
+                }
+                self.store.add_recent(&self.opts.device_id, &self.hostname);
+                self.store.save();
+            }
+            AgentControl::AuthResult { ok: false, message } => {
+                // Gemerkter Schlüssel passt nicht mehr → vergessen.
+                if self.pending_key.take().is_some() && self.store.keys.remove(&self.opts.device_id).is_some() {
+                    self.store.save();
+                }
+                let can_pw = self.challenge.as_ref().is_some_and(|c| c.password);
+                if can_pw {
+                    self.auth = Auth::Password(message);
+                } else {
+                    self.auth = Auth::Waiting;
+                    self.closed = Some(message.unwrap_or_else(|| "Zugriff verweigert".into()));
+                }
+            }
+            AgentControl::SessionInfo { monitors, monitor, control, clipboard, files } => {
+                self.info = Some(SessionInfo { monitors, monitor, control, clipboard, files });
+                let (_, fps, kbps) = QUALITY[self.quality];
+                if self.quality != 0 {
+                    self.ctrl(&ViewerControl::SetQuality { fps, bitrate_kbps: kbps });
+                }
+            }
+            AgentControl::MonitorChanged { index } => {
+                if let Some(i) = &mut self.info {
+                    i.monitor = index;
+                }
+            }
+            AgentControl::Clipboard { text } => {
+                if self.clip_sync {
+                    if let Some(cb) = &mut self.clipboard {
+                        let _ = cb.set_text(text.clone());
+                    }
+                    self.clip_last = Some(text);
+                }
+            }
+            AgentControl::Chat { text } => {
+                self.chat.push((false, text));
+                if self.panel != Panel::Chat {
+                    self.unread += 1;
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+            }
+            AgentControl::DirListing { path, parent, entries } => self.dir = Some((path, parent, entries)),
+            AgentControl::SessionEnded { reason } => self.closed = Some(reason),
+            AgentControl::Error { message } => self.transfers.push(Transfer { text: message, progress: None, error: true }),
+        }
+    }
+
+    // -------------------------------------------------------------- Anmeldung
+
+    fn begin_auth(&mut self) {
+        let Some(c) = &self.challenge else { return };
+        if c.password {
+            let salt = c.salt.clone().unwrap_or_default();
+            if let Some(key) = self.store.key_for(&self.opts.device_id, &salt, c.iterations) {
+                self.send_password_key(&salt, c.iterations, key);
+                return;
+            }
+            if let Some(pw) = self.opts.password.take() {
+                return self.start_password(pw);
+            }
+        }
+        if c.confirm {
+            self.ctrl(&ViewerControl::AuthConfirm { viewer_name: self.viewer_name() });
+            self.auth = Auth::Confirming;
+        } else {
+            self.auth = Auth::Password(None);
+        }
+    }
+
+    fn start_password(&mut self, pw: String) {
+        let Some(c) = &self.challenge else { return };
+        let (salt, iterations) = (c.salt.clone().unwrap_or_default(), c.iterations);
+        self.auth = Auth::Checking;
+        let tx = self.key_tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            if let Ok(key) = derive_key(&pw, &salt, iterations) {
+                let _ = tx.send((salt, iterations, key));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn send_password_key(&mut self, salt: &str, iterations: u32, key: [u8; 32]) {
+        let (Some(c), Some((a, v))) = (&self.challenge, &self.fingerprints) else { return };
+        let response = password_response(&key, &auth_message(&c.nonce, a, v));
+        self.pending_key = Some((salt.to_string(), iterations, key));
+        self.auth = Auth::Checking;
+        self.ctrl(&ViewerControl::AuthPassword { response, viewer_name: Some(self.viewer_name()) });
+    }
+
+    // -------------------------------------------------------------- Dateien
+
+    fn on_file_text(&mut self, msg: FileMessage) {
+        match msg {
+            FileMessage::Start { id, name, size } => {
+                let dir = dirs::download_dir().unwrap_or_else(std::env::temp_dir).join("Remvia");
+                let _ = std::fs::create_dir_all(&dir);
+                let safe: String = name.chars().filter(|c| !matches!(c, '/' | '\\') && !c.is_control()).collect();
+                let mut path = dir.join(if safe.is_empty() { "datei".into() } else { safe.clone() });
+                let mut n = 1;
+                while path.exists() {
+                    path = dir.join(format!("{n}-{safe}"));
+                    n += 1;
+                }
+                match File::create(&path) {
+                    Ok(f) => {
+                        self.download = Some(Download { id, name, path, out: BufWriter::new(f), size, received: 0 });
+                    }
+                    Err(e) => self.transfers.push(Transfer { text: format!("{name}: {e}"), progress: None, error: true }),
+                }
+            }
+            FileMessage::End { id } => {
+                if let Some(mut d) = self.download.take().filter(|d| d.id == id) {
+                    let _ = d.out.flush();
+                    self.transfers.push(Transfer {
+                        text: format!("↓ {} → {}", d.name, d.path.display()),
+                        progress: None,
+                        error: false,
+                    });
+                }
+            }
+            FileMessage::Saved { id, path } => {
+                self.uploads.lock().unwrap().retain(|(i, _)| *i != id);
+                self.transfers.push(Transfer { text: format!("↑ gespeichert: {path}"), progress: None, error: false });
+            }
+            FileMessage::Error { id, message } => {
+                self.uploads.lock().unwrap().retain(|(i, _)| *i != id);
+                if self.download.as_ref().is_some_and(|d| d.id == id) {
+                    if let Some(d) = self.download.take() {
+                        let _ = std::fs::remove_file(&d.path);
+                    }
+                }
+                self.transfers.push(Transfer { text: message, progress: None, error: true });
+            }
+        }
+    }
+
+    fn on_file_data(&mut self, data: &[u8]) {
+        if let Some(d) = &mut self.download {
+            if d.out.write_all(data).is_err() {
+                self.transfers.push(Transfer { text: format!("{}: Schreibfehler", d.name), progress: None, error: true });
+                self.download = None;
+                return;
+            }
+            d.received += data.len() as u64;
+        }
+    }
+
+    fn upload(&mut self, path: PathBuf) {
+        let Ok(meta) = std::fs::metadata(&path) else {
+            return self.transfers.push(Transfer { text: format!("{} nicht gefunden", path.display()), progress: None, error: true });
+        };
+        if !meta.is_file() {
+            return self.transfers.push(Transfer { text: "Nur Dateien können hochgeladen werden".into(), progress: None, error: true });
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "datei".into());
+        self.uploads.lock().unwrap().push((id, name.clone()));
+        let files = self.net.files.clone();
+        std::thread::spawn(move || {
+            let send = |f: FileOut| files.blocking_send(f).is_ok();
+            let start = serde_json::to_string(&FileMessage::Start { id, name, size: meta.len() }).unwrap_or_default();
+            if !send(FileOut::Text(start)) {
+                return;
+            }
+            let Ok(mut file) = File::open(&path) else { return };
+            let mut buf = vec![0u8; FILE_CHUNK_SIZE];
+            loop {
+                match file.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if !send(FileOut::Data(bytes::Bytes::copy_from_slice(&buf[..n]))) {
+                            return;
+                        }
+                    }
+                    Err(_) => return,
+                }
+            }
+            let _ = send(FileOut::Text(serde_json::to_string(&FileMessage::End { id }).unwrap_or_default()));
+        });
+    }
+
+    // -------------------------------------------------------------- Eingaben
+
+    fn handle_input(&mut self, ctx: &egui::Context, rect: egui::Rect, hovered: bool) {
+        let events = ctx.input(|i| i.events.clone());
+        let modifiers = ctx.input(|i| i.modifiers);
+        let typing_elsewhere = ctx.memory(|m| m.focused().is_some());
+        let keys_active = self.capture && !typing_elsewhere;
+
+        let norm = |p: egui::Pos2| {
+            (((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0), ((p.y - rect.top()) / rect.height()).clamp(0.0, 1.0))
+        };
+        if keys_active {
+            for (i, (code, get)) in keys::MODIFIERS.iter().enumerate() {
+                let now = get(&modifiers);
+                if now != self.mods[i] {
+                    self.mods[i] = now;
+                    self.key(code, now);
+                }
+            }
+        }
+        for ev in events {
+            match ev {
+                egui::Event::PointerMoved(p) if rect.contains(p) => {
+                    let (x, y) = norm(p);
+                    if self.last_pos != Some((x, y)) {
+                        self.last_pos = Some((x, y));
+                        self.input(&InputEvent::MouseMove { x, y });
+                    }
+                }
+                egui::Event::PointerButton { pos, button, pressed, .. } => {
+                    if pressed && !rect.contains(pos) {
+                        continue;
+                    }
+                    if pressed {
+                        self.capture = true;
+                        let (x, y) = norm(pos);
+                        self.input(&InputEvent::MouseMove { x, y });
+                    }
+                    let b = match button {
+                        egui::PointerButton::Primary => MouseButton::Left,
+                        egui::PointerButton::Secondary => MouseButton::Right,
+                        egui::PointerButton::Middle => MouseButton::Middle,
+                        egui::PointerButton::Extra1 => MouseButton::Back,
+                        egui::PointerButton::Extra2 => MouseButton::Forward,
+                    };
+                    self.input(&InputEvent::MouseButton { button: b, down: pressed });
+                }
+                egui::Event::MouseWheel { unit, delta, .. } if hovered => {
+                    let k = match unit {
+                        egui::MouseWheelUnit::Point => 1.0,
+                        egui::MouseWheelUnit::Line => 100.0,
+                        egui::MouseWheelUnit::Page => 800.0,
+                    };
+                    self.input(&InputEvent::Wheel { dx: -delta.x * k, dy: -delta.y * k });
+                }
+                egui::Event::Key { key, physical_key, pressed, repeat, .. } if keys_active => {
+                    if repeat {
+                        continue;
+                    }
+                    if let Some(code) = keys::code(physical_key.unwrap_or(key)) {
+                        self.key(code, pressed);
+                    }
+                }
+                // egui fängt Strg+C/X/V ab und meldet sie als eigene Ereignisse.
+                egui::Event::Copy if keys_active => self.tap("KeyC"),
+                egui::Event::Cut if keys_active => self.tap("KeyX"),
+                egui::Event::Paste(text) if keys_active => {
+                    if self.clip_sync {
+                        self.clip_last = Some(text.clone());
+                        self.ctrl(&ViewerControl::Clipboard { text });
+                    }
+                    self.tap("KeyV");
+                }
+                egui::Event::WindowFocused(false) => self.release_all(),
+                _ => {}
+            }
+        }
+    }
+
+    fn tap(&mut self, code: &'static str) {
+        self.input(&InputEvent::Key { code: code.into(), down: true });
+        self.input(&InputEvent::Key { code: code.into(), down: false });
+    }
+
+    fn combo(&mut self, keys: &[&str]) {
+        for k in keys {
+            self.input(&InputEvent::Key { code: (*k).into(), down: true });
+        }
+        for k in keys.iter().rev() {
+            self.input(&InputEvent::Key { code: (*k).into(), down: false });
+        }
+    }
+
+    fn poll_clipboard(&mut self) {
+        if !self.clip_sync || self.clip_check.elapsed() < Duration::from_millis(500) {
+            return;
+        }
+        self.clip_check = Instant::now();
+        let Some(cb) = &mut self.clipboard else { return };
+        if let Ok(text) = cb.get_text() {
+            if self.clip_last.as_deref() != Some(text.as_str()) && text.len() <= 1_000_000 {
+                self.clip_last = Some(text.clone());
+                self.ctrl(&ViewerControl::Clipboard { text });
+            }
+        }
+    }
+
+    // -------------------------------------------------------------- Oberfläche
+
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(if self.hostname.is_empty() { store::format_id(&self.opts.device_id) } else { self.hostname.clone() });
+            if !self.code.is_empty() {
+                ui.label(RichText::new(format!("🔒 {}", self.code)).color(Color32::from_rgb(48, 164, 108)))
+                    .on_hover_text(format!(
+                        "Ende-zu-Ende verschlüsselt ({}). Der Sicherheitscode muss mit dem auf dem Gerät übereinstimmen.",
+                        self.secure_how
+                    ));
+            }
+            if self.auth == Auth::Done && self.image_size[0] > 0 {
+                ui.label(RichText::new(format!("{}×{} · {} fps", self.image_size[0], self.image_size[1], self.fps)).weak());
+            }
+            ui.separator();
+            let Some(info) = &self.info else { return };
+            let (monitors, current, control, clip, files) =
+                (info.monitors.clone(), info.monitor, info.control, info.clipboard, info.files);
+
+            if monitors.len() > 1 {
+                let label = |i: u32| {
+                    if i == ALL_MONITORS {
+                        "Alle Monitore".to_string()
+                    } else {
+                        monitors.iter().find(|m| m.index == i).map(|m| format!("{} ({}×{})", m.name, m.width, m.height)).unwrap_or_default()
+                    }
+                };
+                let mut sel = current;
+                egui::ComboBox::from_id_salt("monitor").selected_text(label(current)).show_ui(ui, |ui| {
+                    for m in &monitors {
+                        ui.selectable_value(&mut sel, m.index, label(m.index));
+                    }
+                    ui.selectable_value(&mut sel, ALL_MONITORS, "Alle Monitore");
+                });
+                if sel != current {
+                    self.ctrl(&ViewerControl::SelectMonitor { index: sel });
+                }
+            }
+            if control {
+                ui.menu_button("Tasten", |ui| {
+                    for (label, keys) in COMBOS {
+                        if ui.button(label).clicked() {
+                            self.combo(keys);
+                            ui.close();
+                        }
+                    }
+                });
+            }
+            let mut q = self.quality;
+            egui::ComboBox::from_id_salt("quality").selected_text(QUALITY[q].0).show_ui(ui, |ui| {
+                for (i, (label, ..)) in QUALITY.iter().enumerate() {
+                    ui.selectable_value(&mut q, i, *label);
+                }
+            });
+            if q != self.quality {
+                self.quality = q;
+                let (_, fps, kbps) = QUALITY[q];
+                self.ctrl(&ViewerControl::SetQuality { fps, bitrate_kbps: kbps });
+            }
+            if clip {
+                let before = self.clip_sync;
+                ui.checkbox(&mut self.clip_sync, "Zwischenablage");
+                if before != self.clip_sync {
+                    self.ctrl(&ViewerControl::SetClipboardSync { enabled: self.clip_sync });
+                    self.clip_last = None;
+                }
+            }
+            if control
+                && ui.button("⌨ Zwischenablage tippen").on_hover_text("Text der lokalen Zwischenablage auf dem Gerät eintippen").clicked()
+            {
+                if let Some(text) = self.clipboard.as_mut().and_then(|c| c.get_text().ok()) {
+                    self.ctrl(&ViewerControl::TypeText { text });
+                }
+            }
+            if files && ui.selectable_label(self.panel == Panel::Files, "Dateien").clicked() {
+                self.panel = if self.panel == Panel::Files { Panel::None } else { Panel::Files };
+                if self.panel == Panel::Files && self.dir.is_none() {
+                    self.ctrl(&ViewerControl::ListDir { path: None });
+                }
+            }
+            let chat = if self.unread > 0 { format!("Chat ({})", self.unread) } else { "Chat".into() };
+            if ui.selectable_label(self.panel == Panel::Chat, chat).clicked() {
+                self.panel = if self.panel == Panel::Chat { Panel::None } else { Panel::Chat };
+                self.unread = 0;
+            }
+            if ui.button(RichText::new("Trennen").color(Color32::from_rgb(229, 72, 77))).clicked() {
+                let _ = self.net.cmds.send(NetCmd::Close);
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        });
+    }
+
+    fn side_panel(&mut self, ui: &mut egui::Ui) {
+        match self.panel {
+            Panel::Chat => {
+                ui.heading("Chat");
+                egui::Panel::bottom("chat-input").show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let r = ui.add(egui::TextEdit::singleline(&mut self.chat_input).hint_text("Nachricht …").desired_width(ui.available_width() - 70.0));
+                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if (ui.button("Senden").clicked() || enter) && !self.chat_input.trim().is_empty() {
+                            let text = std::mem::take(&mut self.chat_input);
+                            self.ctrl(&ViewerControl::Chat { text: text.clone() });
+                            self.chat.push((true, text));
+                            r.request_focus();
+                        }
+                    });
+                });
+                egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
+                    if self.chat.is_empty() {
+                        ui.label(RichText::new("Noch keine Nachrichten.").weak());
+                    }
+                    for (mine, text) in &self.chat {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong(if *mine { "Sie:" } else { "Gerät:" });
+                            ui.label(text);
+                        });
+                    }
+                });
+            }
+            Panel::Files => {
+                ui.heading("Dateien");
+                ui.label(RichText::new("Dateien auf das Fenster ziehen oder Pfad angeben:").small());
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.upload_path).hint_text("/pfad/zur/datei").desired_width(ui.available_width() - 90.0));
+                    if ui.button("Hochladen").clicked() && !self.upload_path.trim().is_empty() {
+                        let p = PathBuf::from(self.upload_path.trim());
+                        self.upload_path.clear();
+                        self.upload(p);
+                    }
+                });
+                let open_uploads: Vec<String> = self.uploads.lock().unwrap().iter().map(|(_, n)| n.clone()).collect();
+                for n in open_uploads {
+                    ui.label(RichText::new(format!("↑ {n} …")).small());
+                }
+                if let Some(d) = &self.download {
+                    let p = if d.size > 0 { d.received as f32 / d.size as f32 } else { 0.0 };
+                    ui.add(egui::ProgressBar::new(p).text(format!("↓ {}", d.name)));
+                }
+                for t in self.transfers.iter().rev().take(5) {
+                    let color = if t.error { Color32::from_rgb(229, 72, 77) } else { ui.visuals().weak_text_color() };
+                    ui.label(RichText::new(&t.text).small().color(color));
+                    if let Some(p) = t.progress {
+                        ui.add(egui::ProgressBar::new(p));
+                    }
+                }
+                ui.horizontal(|ui| {
+                    if ui.small_button("Download-Ordner öffnen").clicked() {
+                        let dir = dirs::download_dir().unwrap_or_else(std::env::temp_dir).join("Remvia");
+                        let _ = std::fs::create_dir_all(&dir);
+                        store::open_external(&dir.display().to_string());
+                    }
+                });
+                ui.separator();
+                let mut nav: Option<Option<String>> = None;
+                let mut download: Option<String> = None;
+                if let Some((path, parent, entries)) = &self.dir {
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(parent.is_some(), egui::Button::new("↑")).clicked() {
+                            nav = Some(parent.clone());
+                        }
+                        ui.label(RichText::new(path).small().monospace());
+                    });
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                        for e in entries {
+                            let full = format!("{}/{}", path.trim_end_matches('/'), e.name);
+                            if e.is_dir {
+                                if ui.selectable_label(false, format!("📁 {}", e.name)).clicked() {
+                                    nav = Some(Some(full));
+                                }
+                            } else if ui
+                                .selectable_label(false, format!("📄 {}  ({})", e.name, human(e.size)))
+                                .on_hover_text("Herunterladen")
+                                .clicked()
+                            {
+                                download = Some(full);
+                            }
+                        }
+                    });
+                }
+                if let Some(p) = nav {
+                    self.ctrl(&ViewerControl::ListDir { path: p });
+                }
+                if let Some(path) = download {
+                    let id = self.next_id;
+                    self.next_id += 1;
+                    self.ctrl(&ViewerControl::Download { id, path });
+                }
+            }
+            Panel::None => {}
+        }
+    }
+
+    fn auth_overlay(&mut self, ui: &mut egui::Ui) {
+        let rect = ui.max_rect();
+        let (title, text): (&str, String) = match &self.auth {
+            Auth::Waiting => ("Verbinde", self.status.clone()),
+            Auth::Checking => ("Anmeldung", "Kennwort wird geprüft …".into()),
+            Auth::Confirming => (
+                "Warte auf Bestätigung",
+                "Der Benutzer am Gerät muss den Zugriff zulassen. Nennen Sie ihm bei Bedarf den Sicherheitscode.".into(),
+            ),
+            Auth::Password(msg) => ("Kennwort", msg.clone().unwrap_or_else(|| "Kennwort des Geräts eingeben.".into())),
+            Auth::Done => return,
+        };
+        egui::Area::new(egui::Id::unique("auth")).fixed_pos(rect.center() - egui::vec2(180.0, 110.0)).show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).inner_margin(16.0).show(ui, |ui| {
+                ui.set_width(360.0);
+                ui.heading(title);
+                ui.label(text);
+                if !self.code.is_empty() && matches!(self.auth, Auth::Confirming | Auth::Password(_)) {
+                    ui.horizontal(|ui| {
+                        ui.label("Sicherheitscode:");
+                        ui.label(RichText::new(&self.code).monospace().strong().size(20.0));
+                    });
+                }
+                let can_pw = self.challenge.as_ref().is_some_and(|c| c.password);
+                if matches!(self.auth, Auth::Password(_)) || (self.auth == Auth::Confirming && can_pw) {
+                    ui.add_space(6.0);
+                    let r = ui.add(egui::TextEdit::singleline(&mut self.password).password(true).hint_text("Kennwort"));
+                    ui.checkbox(&mut self.remember, "Für dieses Gerät merken");
+                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (ui.button("Anmelden").clicked() || enter) && !self.password.is_empty() {
+                        let pw = std::mem::take(&mut self.password);
+                        self.start_password(pw);
+                    }
+                }
+                if matches!(self.auth, Auth::Password(_)) && self.challenge.as_ref().is_some_and(|c| c.confirm) && ui.button("Stattdessen Bestätigung am Gerät anfragen").clicked() {
+                    self.ctrl(&ViewerControl::AuthConfirm { viewer_name: self.viewer_name() });
+                    self.auth = Auth::Confirming;
+                }
+            });
+        });
+    }
+}
+
+fn human(n: u64) -> String {
+    const U: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < U.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 { format!("{n} B") } else { format!("{v:.1} {}", U[i]) }
+}
+
+impl eframe::App for Viewer {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll_events(&ctx);
+        self.poll_clipboard();
+        if self.clip_sync {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+
+        // Neues Bild in die Textur
+        if let Some(img) = self.frame.lock().unwrap().take() {
+            let color = egui::ColorImage::from_rgba_unmultiplied([img.width, img.height], &img.data);
+            self.image_size = [img.width, img.height];
+            if self.texture.is_none() {
+                self.status = "Verbunden".into();
+            }
+            match &mut self.texture {
+                Some(t) => t.set(color, egui::TextureOptions::LINEAR),
+                None => self.texture = Some(ctx.load_texture("bild", color, egui::TextureOptions::LINEAR)),
+            }
+            self.fps_frames += 1;
+        }
+        if self.fps_t.elapsed() >= Duration::from_secs(1) {
+            self.fps = self.fps_frames;
+            self.fps_frames = 0;
+            self.fps_t = Instant::now();
+            if std::env::var_os("REMVIA_DEBUG").is_some() {
+                eprintln!(
+                    "[viewer] {} · {}×{} · {} fps · {}",
+                    self.status, self.image_size[0], self.image_size[1], self.fps, self.secure_how
+                );
+            }
+        }
+
+        // Dateien per Drag & Drop
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        if self.info.as_ref().is_some_and(|i| i.files) {
+            for p in dropped {
+                self.panel = Panel::Files;
+                self.upload(p);
+            }
+        }
+
+        egui::Panel::top("werkzeuge").show(ui, |ui| {
+            ui.add_space(2.0);
+            self.toolbar(ui);
+            ui.add_space(2.0);
+        });
+        if self.panel != Panel::None {
+            egui::Panel::right("seite").resizable(true).default_size(320.0).show(ui, |ui| {
+                if ui.input(|i| i.pointer.any_pressed()) && ui.rect_contains_pointer(ui.max_rect()) {
+                    self.capture = false;
+                }
+                self.side_panel(ui);
+            });
+        }
+
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::BLACK)).show(ui, |ui| {
+            let avail = ui.available_rect_before_wrap();
+            if let Some(reason) = self.closed.clone() {
+                ui.centered_and_justified(|ui| {
+                    ui.label(RichText::new(format!("Sitzung beendet: {reason}")).color(Color32::WHITE).size(18.0));
+                });
+                return;
+            }
+            let rect = match &self.texture {
+                Some(t) => {
+                    let size = t.resolution_vec2();
+                    let scale = (avail.width() / size.x).min(avail.height() / size.y);
+                    let r = egui::Rect::from_center_size(avail.center(), size * scale);
+                    ui.painter().image(t.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                    r
+                }
+                None => {
+                    if self.auth == Auth::Done {
+                        ui.painter().text(avail.center(), egui::Align2::CENTER_CENTER, &self.status, egui::FontId::proportional(16.0), Color32::GRAY);
+                    }
+                    avail
+                }
+            };
+            let resp = ui.interact(avail, egui::Id::unique("bild"), egui::Sense::click_and_drag());
+            if resp.clicked() || resp.drag_started() {
+                self.capture = true;
+                ctx.memory_mut(|m| m.surrender_focus(m.focused().unwrap_or(egui::Id::NULL)));
+            }
+            if self.auth == Auth::Done {
+                ctx.set_cursor_icon(if resp.hovered() { egui::CursorIcon::None } else { egui::CursorIcon::Default });
+                self.handle_input(&ctx, rect, resp.hovered());
+            }
+            self.auth_overlay(ui);
+        });
+
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.release_all();
+            let _ = self.net.cmds.send(NetCmd::Close);
+        }
+    }
+}

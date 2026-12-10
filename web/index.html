@@ -16,13 +16,34 @@
     <section class="card">
       <h2>Verbinden</h2>
       <form id="connect-form" class="connect">
-        <input id="device-id" inputmode="numeric" autocomplete="off"
-               placeholder="Geräte-ID, z. B. 123 456 789" aria-label="Geräte-ID">
+        <label class="field">
+          <span>Geräte-ID</span>
+          <input id="device-id" inputmode="numeric" autocomplete="off" placeholder="123 456 789" required>
+        </label>
+        <label class="field">
+          <span>Kennwort</span>
+          <input id="password" type="password" autocomplete="off"
+                 placeholder="leer lassen = Bestätigung am Gerät anfragen">
+        </label>
+        <label class="field">
+          <span>Ihr Name</span>
+          <input id="viewer-name" autocomplete="name" placeholder="wird am Gerät angezeigt">
+        </label>
+        <label class="toggle" id="relay-wrap">
+          <input type="checkbox" id="force-relay">
+          Immer über den Server verbinden (Relay, z. B. bei strenger Firewall)
+        </label>
         <button type="submit">Verbinden</button>
       </form>
+      <p id="insecure-hint" class="hint" hidden>
+        Diese Seite ist nicht über HTTPS geladen. Die Anmeldung per Kennwort und die
+        Zwischenablage funktionieren nur über HTTPS (oder auf localhost).
+      </p>
     </section>
 
-    <section class="card">
+    <p id="login-hint" class="hint" hidden></p>
+
+    <section class="card" id="devices-card" hidden>
       <div class="card-head">
         <h2>Online-Geräte</h2>
         <button id="refresh" class="ghost" type="button">Aktualisieren</button>
@@ -33,15 +54,91 @@
 
   <section id="session" class="session" hidden>
     <div class="session-bar">
-      <span id="session-title"></span>
+      <span id="session-title" class="session-title"></span>
+      <span id="secure" class="secure" hidden title="">🔒 <span id="secure-code"></span></span>
       <span id="session-stats" class="muted"></span>
-      <button id="disconnect" class="danger" type="button">Trennen</button>
+      <div class="tools">
+        <select id="monitor-select" hidden aria-label="Bildschirm"></select>
+        <select id="keys-select" hidden aria-label="Sondertasten" title="Tastenkombination auf dem Gerät auslösen">
+          <option value="">Tasten …</option>
+          <option value="ctrl_alt_del">Strg+Alt+Entf</option>
+          <option value="super">Super / Windows</option>
+          <option value="alt_tab">Alt+Tab</option>
+          <option value="alt_f4">Alt+F4</option>
+          <option value="ctrl_esc">Strg+Esc</option>
+          <option value="print">Druck</option>
+        </select>
+        <select id="quality-select" hidden aria-label="Qualität" title="Bildqualität und Bandbreite">
+          <option value="balanced">Ausgewogen</option>
+          <option value="best">Beste Qualität</option>
+          <option value="low">Niedrige Bandbreite</option>
+        </select>
+        <label id="clip-wrap" class="toggle" hidden title="Zwischenablage in beide Richtungen abgleichen">
+          <input type="checkbox" id="clip-toggle"> Zwischenablage
+        </label>
+        <button id="type-clip" class="ghost" type="button" hidden
+                title="Text der lokalen Zwischenablage auf dem Gerät eintippen (z. B. für Kennwortfelder)">
+          ⌨ Zwischenablage tippen
+        </button>
+        <button id="btn-files" class="ghost" type="button" hidden>Dateien</button>
+        <button id="btn-chat" class="ghost" type="button" hidden>Chat <span id="chat-badge" class="badge" hidden></span></button>
+        <button id="disconnect" class="danger" type="button">Trennen</button>
+      </div>
     </div>
-    <div class="stage">
-      <video id="screen" autoplay playsinline muted tabindex="0"></video>
-      <div id="stage-hint" class="stage-hint">Warte auf Bild …</div>
+
+    <div class="session-body">
+      <div class="stage">
+        <video id="screen" autoplay playsinline muted tabindex="0"></video>
+        <canvas id="screen-canvas" tabindex="0" hidden></canvas>
+        <div id="stage-hint" class="stage-hint">Verbinde …</div>
+
+        <div id="auth" class="auth" hidden>
+          <div class="auth-card">
+            <h3 id="auth-title">Anmeldung</h3>
+            <p id="auth-text"></p>
+            <p id="auth-code-row" class="auth-code" hidden>
+              Sicherheitscode: <strong id="auth-code"></strong>
+            </p>
+            <form id="auth-form" class="auth-form" hidden>
+              <input id="auth-password" type="password" autocomplete="off" placeholder="Kennwort">
+              <button type="submit">Anmelden</button>
+            </form>
+            <div class="auth-actions">
+              <button id="auth-confirm" class="ghost" type="button" hidden>Bestätigung am Gerät anfragen</button>
+              <button id="auth-cancel" class="ghost" type="button">Abbrechen</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <aside id="panel" class="panel" hidden>
+        <div id="panel-chat" class="panel-view" hidden>
+          <div class="panel-head"><h3>Chat</h3><button class="ghost close-panel" type="button">✕</button></div>
+          <div id="chat-log" class="chat-log"><p class="muted">Nachrichten an den Benutzer am Gerät.</p></div>
+          <form id="chat-form" class="chat-form">
+            <input id="chat-input" autocomplete="off" placeholder="Nachricht …">
+            <button type="submit">Senden</button>
+          </form>
+        </div>
+
+        <div id="panel-files" class="panel-view" hidden>
+          <div class="panel-head"><h3>Dateien</h3><button class="ghost close-panel" type="button">✕</button></div>
+          <label id="drop" class="drop">
+            <input id="file-input" type="file" multiple hidden>
+            Dateien hierher ziehen oder <u>auswählen</u> – sie werden auf das Gerät hochgeladen.
+          </label>
+          <ul id="transfers" class="transfers"></ul>
+          <div class="browser-head">
+            <button id="dir-up" class="ghost" type="button" title="Übergeordneter Ordner">↑</button>
+            <code id="dir-path" class="dir-path"></code>
+          </div>
+          <ul id="dir-list" class="dir-list"></ul>
+        </div>
+      </aside>
     </div>
   </section>
+
+  <div id="toast" class="toast" hidden></div>
 
   <script type="module" src="app.js"></script>
 </body>
