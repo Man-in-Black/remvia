@@ -83,7 +83,10 @@ docker compose logs remvia | grep Einrichtung
 - Daten (SQLite) liegen im Volume `remvia-data`.
 - Der Port ist standardmäßig nur lokal erreichbar (`127.0.0.1:8080`), passend für einen Reverse-Proxy oder Tunnel auf dem Host. Direkt erreichbar mit `REMVIA_PORT=8080` in `.env`.
 - **Cloudflare-Tunnel im selben Compose:** Tunnel im Cloudflare-Dashboard anlegen, als Ziel `http://remvia:8080` eintragen, Token als `TUNNEL_TOKEN` in `.env` und `docker compose --profile tunnel up -d`. Details in [docs/CLOUDFLARE.md](docs/CLOUDFLARE.md).
-- **Fertiges Image:** GitHub Actions baut bei jedem Push `ghcr.io/man-in-black/remvia:latest`. Bei privatem Repository vorher `docker login ghcr.io` (Token mit `read:packages`), dann `docker compose pull && docker compose up -d`.
+- **Fertiges Image (amd64 und arm64):** GitHub Actions baut bei jedem Push `ghcr.io/man-in-black/remvia:latest`. Bei privatem Repository vorher `docker login ghcr.io` (Token mit `read:packages`), dann `docker compose pull && docker compose up -d`.
+- **Ohne Registry-Zugang:** Das Image liegt auch als Datei am Actions-Lauf (`remvia-image-arm64` bzw. `-amd64`):
+  `gh run download -n remvia-image-arm64 && gunzip -c remvia-arm64.tar.gz | ssh server docker load`, danach auf dem Server `docker compose up -d`.
+- Der Rust-Build braucht einige GB Platz. Auf kleinen Servern besser das fertige Image verwenden statt `--build`.
 - **Benutzer per Kommandozeile:** `docker compose exec remvia remvia-server user add NAME --admin`
 - **Sicherung:** `docker compose cp remvia:/data/remvia.db ./remvia-backup.db`
 

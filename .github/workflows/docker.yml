@@ -44,8 +44,44 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: .
+          platforms: linux/amd64,linux/arm64
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      # Zusätzlich als Datei, für Server ohne Zugang zur Registry:
+      #   gh run download -n remvia-image-arm64 && gunzip -c remvia-arm64.tar.gz | docker load
+      - name: Image-Datei arm64
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/arm64
+          tags: ghcr.io/${{ github.repository_owner }}/remvia:latest
+          outputs: type=docker,dest=remvia-arm64.tar
+          cache-from: type=gha
+      - name: Image-Datei amd64
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          tags: ghcr.io/${{ github.repository_owner }}/remvia:latest
+          outputs: type=docker,dest=remvia-amd64.tar
+          cache-from: type=gha
+      - name: Komprimieren
+        if: github.event_name != 'pull_request'
+        run: gzip -9 remvia-arm64.tar remvia-amd64.tar
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: remvia-image-arm64
+          path: remvia-arm64.tar.gz
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: remvia-image-amd64
+          path: remvia-amd64.tar.gz
+          retention-days: 14
