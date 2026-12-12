@@ -8,22 +8,15 @@ publish.workspace = true
 [dependencies]
 anyhow = "1.0.105"
 arboard = { version = "3.7", features = ["wayland-data-control"] }
-async-trait = "0.1.92"
-base64 = "0.23"
 bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive"] }
 dirs = "7"
 eframe = "0.38"
-env-libvpx-sys = { version = "5", features = ["generate"] }
-futures-util = "0.3.34"
 hex = "0.4.3"
-rtc = "0.21.3"
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
-tokio = { version = "1.54.1", features = ["full"] }
-tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "platform-verifier", "json"] }
-webrtc = "0.21.3"
 remvia-proto.workspace = true
 remvia-core.workspace = true
+remvia-client.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }

@@ -28,7 +28,9 @@
 ### remvia-agent
 - **Capture** (`src/capture/`)
   - Linux: xdg-desktop-portal (RemoteDesktop + ScreenCast) + PipeWire, mehrere Monitore. „Alle Monitore“ setzt die Bilder zu einer Leinwand zusammen (`composite.rs`); Mauspositionen werden auf den richtigen Monitor zurückgerechnet.
-  - Windows/macOS: scap, nur Bild.
+  - Windows/macOS (`desktop.rs`): scap (Windows Graphics Capture bzw. ScreenCaptureKit), ein Aufnahme-Thread je Monitor, „Alle Monitore“ ebenfalls über `composite.rs`. Eingaben über `remvia-input`: `SendInput` mit Scancodes bzw. `CGEvent` mit macOS-Keycodes, Text per Unicode.
+  - Android (`android.rs`): Bilder kommen von der App (MediaProjection), Eingaben gehen an ihren Bedienungshilfen-Dienst.
+- **Bibliothek und Programm:** `lib.rs`/`service.rs` enthalten den Dienst (Server-Verbindung, Sitzungen, Hauptfenster, LAN), `main.rs` nur Kommandozeile und Verwaltung. Unter Android startet die App den Dienst; `android.rs` ist die Brücke (JSON-Nachrichten per Poll, Fenster und Dialoge übernimmt die App).
 - **Encoding:** VP8 (libvpx), Echtzeit, Bildschirminhalte, Schlüsselbild auf Anforderung.
 - **Sitzung** (`session.rs`): ein Akteur je Sitzung. Der Transport ist über `link.rs` abstrahiert (WebRTC oder Relay).
 - **Zugang** (`access.rs`): dauerhaftes Kennwort, Einmal-Kennwort, Bestätigung, Sperre nach Fehlversuchen. Die Konfiguration ist zur Laufzeit änderbar; das Hauptfenster ändert sie über den Agent.
@@ -37,11 +39,17 @@
 ### remvia-ui
 - **`home`:** Hauptfenster mit den Reitern Dieses Gerät, Verbinden, Adressbuch und Einstellungen. Spricht mit dem Agent über JSON-Zeilen auf stdin/stdout (`UiLine`) und mit dem Server per HTTP (Client-Login, Adressbuch).
 - **`view`:** nativer Viewer.
-  - Netzwerk: WebRTC-Empfang (VP8-Depacketizer, libvpx-Decoder) bzw. Relay.
+  - Netzwerk und Decoder kommen aus `remvia-client` (WebRTC-Empfang, VP8-Depacketizer, libvpx-Decoder bzw. Relay); die Android-App nutzt denselben Kern.
   - Bedienung: egui-Eingaben → `InputEvent`.
   - Funktionen: Toolbar wie im Web, Dateien direkt auf die Platte.
 - **`confirm`, `session`:** Dialoge auf dem Gerät.
 - **Speicher:** `~/.config/remvia/client.json` mit API-Token, zuletzt verbundenen Geräten und gemerkten Schlüsseln.
+
+### Android-App (`android/`, `crates/remvia-android`)
+- `libremvia.so` (Rust, JNI über `jni-sys`) enthält Agent und Viewer-Kern; libvpx ist statisch für Android gebaut (`scripts/build-libvpx.sh`).
+- Viewer: Bilder werden in Rust dekodiert und direkt in die `Surface` einer `TextureView` geschrieben (ANativeWindow); Anmeldung inkl. gemerkter Schlüssel ebenfalls in Rust.
+- Agent: `ShareService` (Vordergrunddienst, MediaProjection → ImageReader, RGBA) liefert Bilder, `InputService` (Bedienungshilfe) setzt Eingaben in Gesten, globale Aktionen und Text im fokussierten Feld um.
+- Kommunikation: JSON-Nachrichten, abgeholt per blockierendem Poll mit Zeitlimit; keine Rückrufe aus Rust-Threads in die JVM.
 
 ### remvia-server
 - `hub.rs`: verbundene Agents, Sitzungen, Weiterleitung (JSON und Relay-Binärrahmen mit Gegendruck).

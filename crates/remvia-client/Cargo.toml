@@ -1,0 +1,23 @@
+[package]
+name = "remvia-client"
+description = "Remvia: Viewer-Kern (Signaling, WebRTC/Relay, VP8-Decoder) für Desktop und Android"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+async-trait = "0.1.92"
+bytes = "1.12.2"
+env-libvpx-sys = { version = "5", features = ["generate"] }
+futures-util = "0.3.34"
+remvia-core.workspace = true
+remvia-proto.workspace = true
+rtc = "0.21.3"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-native-certs = "0.8"
+serde_json.workspace = true
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+webpki-roots = "1"
+webrtc = "0.21.3"

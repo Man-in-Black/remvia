@@ -1,5 +1,8 @@
 //! Startet `remvia-ui` (liegt neben dem Agent) für Dialoge und Fenster auf
 //! dem Gerät und spricht über stdin/stdout (JSON-Zeilen) mit ihm.
+//!
+//! Unter Android übernimmt die App die Fenster; dieselben JSON-Zeilen laufen
+//! dann über die Brücke in [`crate::android`].
 
 use std::{path::PathBuf, process::Stdio, time::Duration};
 
@@ -38,8 +41,32 @@ fn ui_binary() -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Zeile eines Fensters → Ereignis (`None` = nicht relevant).
+pub(crate) fn parse_event(line: &str) -> Option<UiEvent> {
+    match serde_json::from_str::<Line>(line) {
+        Ok(Line::Chat { text }) => Some(UiEvent::Chat(text)),
+        Ok(Line::End) => Some(UiEvent::EndSession),
+        Ok(Line::NewOtp) => Some(UiEvent::NewOtp),
+        Ok(l @ (Line::GetConfig
+        | Line::SetOptions { .. }
+        | Line::SetPassword { .. }
+        | Line::SetServer { .. }
+        | Line::Claim { .. })) => Some(UiEvent::Request(l)),
+        Ok(_) => None,
+        Err(e) => {
+            debug!("remvia-ui: {e}: {line}");
+            None
+        }
+    }
+}
+
 /// Zeigt den Bestätigungsdialog. `Ok(true)` = zugelassen.
 pub async fn confirm(viewer: &str, code: &str, timeout: Duration) -> Result<bool> {
+    #[cfg(target_os = "android")]
+    {
+        return Ok(crate::android::confirm(viewer, code, timeout).await);
+    }
+    #[allow(unreachable_code)]
     let mut child = Command::new(ui_binary()?)
         .args(["confirm", "--viewer", viewer, "--code", code])
         .args(["--timeout", &timeout.as_secs().to_string()])
@@ -60,12 +87,23 @@ pub async fn confirm(viewer: &str, code: &str, timeout: Duration) -> Result<bool
 
 /// Ein laufendes Fenster (Sitzung oder ID-Fenster).
 pub struct Window {
-    child: Child,
-    stdin: Option<ChildStdin>,
+    io: Io,
+}
+
+enum Io {
+    Process { child: Child, stdin: Option<ChildStdin> },
+    /// Android: Fenster der App, über die Brücke angesprochen.
+    #[cfg(target_os = "android")]
+    Bridge(u64),
 }
 
 impl Window {
     fn spawn(args: &[&str], events: mpsc::UnboundedSender<UiEvent>) -> Result<Self> {
+        #[cfg(target_os = "android")]
+        {
+            return Ok(Self { io: Io::Bridge(crate::android::open_window(args, events)) });
+        }
+        #[allow(unreachable_code)]
         let mut child = Command::new(ui_binary()?)
             .args(args)
             .stdin(Stdio::piped())
@@ -78,28 +116,14 @@ impl Window {
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                let ev = match serde_json::from_str::<Line>(&line) {
-                    Ok(Line::Chat { text }) => UiEvent::Chat(text),
-                    Ok(Line::End) => UiEvent::EndSession,
-                    Ok(Line::NewOtp) => UiEvent::NewOtp,
-                    Ok(l @ (Line::GetConfig
-                    | Line::SetOptions { .. }
-                    | Line::SetPassword { .. }
-                    | Line::SetServer { .. }
-                    | Line::Claim { .. })) => UiEvent::Request(l),
-                    Ok(_) => continue,
-                    Err(e) => {
-                        debug!("remvia-ui: {e}: {line}");
-                        continue;
-                    }
-                };
+                let Some(ev) = parse_event(&line) else { continue };
                 if events.send(ev).is_err() {
                     return;
                 }
             }
             let _ = events.send(UiEvent::Closed);
         });
-        Ok(Self { child, stdin })
+        Ok(Self { io: Io::Process { child, stdin } })
     }
 
     /// Sitzungsfenster mit Chat.
@@ -113,12 +137,20 @@ impl Window {
     }
 
     async fn send(&mut self, line: &Line) {
-        let Some(stdin) = self.stdin.as_mut() else { return };
+        let stdin = match &mut self.io {
+            Io::Process { stdin, .. } => stdin,
+            #[cfg(target_os = "android")]
+            Io::Bridge(id) => {
+                crate::android::window_line(*id, line);
+                return;
+            }
+        };
+        let Some(pipe) = stdin.as_mut() else { return };
         let Ok(mut json) = serde_json::to_string(line) else { return };
         json.push('\n');
-        if let Err(e) = stdin.write_all(json.as_bytes()).await {
+        if let Err(e) = pipe.write_all(json.as_bytes()).await {
             warn!("Fenster nicht erreichbar: {e}");
-            self.stdin = None;
+            *stdin = None;
         }
     }
 
@@ -143,10 +175,16 @@ impl Window {
     }
 
     /// Schließt das Fenster (stdin schließen, notfalls beenden).
-    pub async fn close(mut self) {
-        self.stdin = None;
-        if tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await.is_err() {
-            let _ = self.child.kill().await;
+    pub async fn close(self) {
+        match self.io {
+            Io::Process { mut child, stdin } => {
+                drop(stdin);
+                if tokio::time::timeout(Duration::from_secs(2), child.wait()).await.is_err() {
+                    let _ = child.kill().await;
+                }
+            }
+            #[cfg(target_os = "android")]
+            Io::Bridge(id) => crate::android::close_window(id),
         }
     }
 }

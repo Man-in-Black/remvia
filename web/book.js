@@ -6,7 +6,7 @@ await renderTopbar("book");
 const info = await requireLogin();
 let entries = [];
 
-const OS = { linux: "Linux", windows: "Windows", macos: "macOS", other: "Sonstiges" };
+const OS = { linux: "Linux", windows: "Windows", macos: "macOS", android: "Android", other: "Sonstiges" };
 
 function connectUrl(id) {
   return `/?connect=${encodeURIComponent(id)}`;

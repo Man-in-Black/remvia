@@ -1,0 +1,190 @@
+name: Clients
+
+# Baut Agent und Client für Windows und macOS sowie die Android-App.
+# Ergebnisse liegen als Artefakte am Lauf; bei Tags (v*) zusätzlich im Release.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  LIBVPX_VERSION: "1.15.0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: libvpx aus dem Cache
+        id: vpx-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vcpkg-installed
+          key: vcpkg-libvpx-x64-windows-static-md-v1
+      - name: libvpx (vcpkg, statisch, dynamische CRT wie Rust)
+        if: steps.vpx-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          vcpkg install libvpx:x64-windows-static-md --x-install-root="$env:RUNNER_TEMP\vcpkg-installed"
+      - name: libvpx einbinden
+        shell: pwsh
+        run: |
+          $root = "$env:RUNNER_TEMP\vcpkg-installed\x64-windows-static-md"
+          $lib = Get-ChildItem "$root\lib" -Filter "*vpx*.lib" | Select-Object -First 1
+          if (-not $lib) { throw "libvpx.lib nicht gefunden" }
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\vpx" | Out-Null
+          # env-libvpx-sys linkt unter Windows statisch gegen „libvpx.lib“.
+          Copy-Item $lib.FullName "$env:RUNNER_TEMP\vpx\libvpx.lib"
+          "VPX_LIB_DIR=$env:RUNNER_TEMP\vpx" >> $env:GITHUB_ENV
+          "VPX_INCLUDE_DIR=$root\include" >> $env:GITHUB_ENV
+          "VPX_VERSION=$env:LIBVPX_VERSION" >> $env:GITHUB_ENV
+          "VPX_STATIC=1" >> $env:GITHUB_ENV
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+      - name: Bauen
+        run: cargo build --release --locked -p remvia-agent -p remvia-ui
+      - name: Tests (Eingabe, Protokoll)
+        run: cargo test --locked -p remvia-input -p remvia-proto
+      - name: Paket
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist\Remvia | Out-Null
+          Copy-Item target\release\remvia-agent.exe, target\release\remvia-ui.exe dist\Remvia\
+          Compress-Archive -Path dist\Remvia -DestinationPath remvia-windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remvia-windows-x64
+          path: remvia-windows-x64.zip
+          retention-days: 30
+
+  macos:
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: x86_64
+            target: x86_64-apple-darwin
+    env:
+      # ScreenCaptureKit gibt es ab macOS 12.3.
+      MACOSX_DEPLOYMENT_TARGET: "12.3"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: libvpx aus dem Cache
+        id: vpx-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vpx
+          key: libvpx-${{ env.LIBVPX_VERSION }}-macos-${{ matrix.arch }}-v1
+      - name: libvpx bauen (statisch, nur VP8)
+        if: steps.vpx-cache.outputs.cache-hit != 'true'
+        run: |
+          brew install nasm
+          curl -fsSL "https://github.com/webmproject/libvpx/archive/refs/tags/v${LIBVPX_VERSION}.tar.gz" | tar -xz
+          scripts/build-libvpx.sh macos-${{ matrix.arch }} "libvpx-${LIBVPX_VERSION}" "$RUNNER_TEMP/vpx"
+      - name: Bauen
+        run: |
+          export VPX_LIB_DIR="$RUNNER_TEMP/vpx/lib" VPX_INCLUDE_DIR="$RUNNER_TEMP/vpx/include" VPX_VERSION="$LIBVPX_VERSION" VPX_STATIC=1
+          cargo build --release --locked --target ${{ matrix.target }} -p remvia-agent -p remvia-ui
+      - name: App-Bundle
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          [[ "$GITHUB_REF" == refs/tags/v* ]] || version="0.1.0"
+          scripts/macos-bundle.sh target/${{ matrix.target }}/release dist/Remvia.app "$version"
+          # Keine Abhängigkeit zu Homebrew-Bibliotheken.
+          ! otool -L dist/Remvia.app/Contents/MacOS/remvia-agent | grep -E "/opt/homebrew|/usr/local"
+          ditto -c -k --keepParent dist/Remvia.app remvia-macos-${{ matrix.arch }}.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remvia-macos-${{ matrix.arch }}
+          path: remvia-macos-${{ matrix.arch }}.zip
+          retention-days: 30
+
+  android:
+    runs-on: ubuntu-latest
+    env:
+      NDK_VERSION: "27.2.12479018"
+      # Optional: Release-Signatur (sonst Debug-Schlüssel des Runners).
+      KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: NDK und libclang
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libclang-dev
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;${NDK_VERSION}" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+      - name: libvpx aus dem Cache
+        id: vpx-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vpx
+          key: libvpx-${{ env.LIBVPX_VERSION }}-android-ndk${{ env.NDK_VERSION }}-v1
+      - name: libvpx bauen (statisch, nur VP8)
+        if: steps.vpx-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "https://github.com/webmproject/libvpx/archive/refs/tags/v${LIBVPX_VERSION}.tar.gz" | tar -xz
+          scripts/build-libvpx.sh android-arm64 "libvpx-${LIBVPX_VERSION}" "$RUNNER_TEMP/vpx/arm64-v8a"
+          scripts/build-libvpx.sh android-x86_64 "libvpx-${LIBVPX_VERSION}" "$RUNNER_TEMP/vpx/x86_64"
+      - name: Native Bibliothek
+        run: VPX_ANDROID="$RUNNER_TEMP/vpx" scripts/build-android-libs.sh release
+      - name: Signaturschlüssel
+        if: env.KEYSTORE_B64 != ''
+        run: |
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/remvia.jks"
+          echo "REMVIA_KEYSTORE=$RUNNER_TEMP/remvia.jks" >> "$GITHUB_ENV"
+      - name: APK bauen
+        working-directory: android
+        env:
+          REMVIA_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          REMVIA_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          REMVIA_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          REMVIA_VERSION_CODE: ${{ github.run_number }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then export REMVIA_VERSION_NAME="${GITHUB_REF_NAME#v}"; fi
+          ./gradlew assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk ../remvia-android.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remvia-android
+          path: remvia-android.apk
+          retention-days: 30
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, macos, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Release anlegen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --generate-notes \
+            || gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --clobber

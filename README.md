@@ -1,8 +1,11 @@
 # Remvia
 
-Selbst gehostete Fernwartung für Windows, Linux und macOS.
+Selbst gehostete Fernwartung für Windows, Linux, macOS und Android.
 
-> Status: **Prototyp.** Linux (getestet: KDE Plasma, Wayland) mit Bild, Fernsteuerung, Zwischenablage, Dateien und Chat. Windows/macOS: nur Bild, ungetestet.
+> Status: **Prototyp.**
+> - Linux (getestet: KDE Plasma, Wayland): Bild, Fernsteuerung, Zwischenablage, Dateien und Chat.
+> - Windows und macOS: Bild (alle Monitore) und Fernsteuerung umgesetzt; bisher nur per Cross-Check kompiliert, nicht auf echter Hardware getestet.
+> - Android (getestet im Emulator, Android 15): App als Viewer und als fernwartbares Gerät.
 
 ## Funktionen
 
@@ -43,13 +46,29 @@ Selbst gehostete Fernwartung für Windows, Linux und macOS.
 
 | Verzeichnis | Inhalt |
 |---|---|
-| `crates/remvia-agent` | Agent auf dem Gerät: Aufnahme, Eingaben, Sitzungen, LAN-Dienst |
+| `crates/remvia-agent` | Agent auf dem Gerät: Aufnahme, Eingaben, Sitzungen, LAN-Dienst (Programm und Bibliothek) |
 | `crates/remvia-ui` | Oberfläche: Hauptfenster, Viewer, Bestätigungsdialog, Sitzungsfenster |
+| `crates/remvia-client` | Viewer-Kern: Signaling, WebRTC/Relay, VP8-Decoder (Desktop und Android) |
+| `crates/remvia-input` | Tastencodes und Eingaben für Windows (SendInput) und macOS (CGEvent) |
+| `crates/remvia-android` | Native Bibliothek der Android-App (JNI) |
+| `android/` | Android-App (Kotlin, Jetpack Compose) |
 | `crates/remvia-server` | Server: Signaling, Relay, Konten, Adressbuch, Web-Konsole |
 | `crates/remvia-core` | Gemeinsame Krypto (Anmeldung, Relay-Verschlüsselung) |
 | `crates/remvia-proto` | Gemeinsame Nachrichtentypen |
 | `web/` | Web-Oberfläche (reines HTML/JS) |
 | `docs/` | [Architektur](docs/ARCHITECTURE.md), [Roadmap](docs/ROADMAP.md), [Cloudflare-Tunnel](docs/CLOUDFLARE.md) |
+
+## Fertige Pakete
+
+GitHub Actions baut bei jedem Push (Workflow „Clients“):
+
+| Artefakt | Inhalt |
+|---|---|
+| `remvia-windows-x64` | `remvia-agent.exe` und `remvia-ui.exe` (ZIP) |
+| `remvia-macos-arm64`, `remvia-macos-x86_64` | `Remvia.app` (ZIP, ad-hoc signiert) |
+| `remvia-android` | `remvia-android.apk` (arm64 und x86_64) |
+
+Download z. B. mit `gh run download -n remvia-windows-x64`. Bei Tags `v*` landen die Pakete zusätzlich im GitHub-Release.
 
 ## Voraussetzungen
 
@@ -146,6 +165,85 @@ Unter Linux fragt der Desktop beim ersten Mal nach Bildschirmfreigabe und
 Fernsteuerung. Die Freigabe wird gespeichert
 (`~/.config/remvia/remotedesktop-restore-token`). Für „Alle Monitore“ im
 Freigabedialog alle Bildschirme auswählen.
+
+### Windows
+
+ZIP entpacken und `remvia-agent.exe` starten; `remvia-ui.exe` muss daneben
+liegen. Aus einer Konsole gestartet, erscheinen Log und Unterbefehle
+(`remvia-agent.exe status`) dort.
+
+- Aufnahme per Windows Graphics Capture, Eingaben per `SendInput`.
+- Einschränkungen eines normalen Benutzerprozesses: Fenster mit
+  Administratorrechten (UAC-Dialog, Task-Manager als Admin) lassen sich nicht
+  bedienen, Strg+Alt+Entf löst keinen Sicherheitsdialog aus. Dafür ist ein
+  Windows-Dienst nötig (Roadmap).
+
+Selbst bauen: libvpx über vcpkg (`vcpkg install libvpx:x64-windows-static-md`),
+dann `VPX_LIB_DIR` (Ordner mit `libvpx.lib`), `VPX_INCLUDE_DIR`, `VPX_VERSION`
+und `VPX_STATIC=1` setzen, LLVM für bindgen installieren. Siehe
+`.github/workflows/clients.yml`.
+
+### macOS
+
+`Remvia.app` nach „Programme“ ziehen und starten (ab macOS 12.3). Beim ersten
+Start fragt macOS nach zwei Freigaben unter **Systemeinstellungen →
+Datenschutz & Sicherheit**:
+
+- **Bildschirmaufnahme** – für das Bild. Danach Remvia neu starten.
+- **Bedienungshilfen** – für Maus und Tastatur.
+
+Die App ist nur ad-hoc signiert: beim ersten Öffnen per Rechtsklick → „Öffnen“
+bestätigen. Nach einem Update müssen die Freigaben ggf. neu erteilt werden.
+
+Selbst bauen: `scripts/build-libvpx.sh macos-arm64 <libvpx-quellen> <prefix>`,
+dann wie unter Windows `VPX_*` setzen, `cargo build --release` und
+`scripts/macos-bundle.sh target/release Remvia.app`.
+
+### Android
+
+`remvia-android.apk` installieren (Installation aus unbekannten Quellen
+erlauben). Die App hat drei Bereiche:
+
+- **Dieses Gerät:** ID und Einmal-Kennwort. „Freigabe starten“ gibt den
+  Bildschirm frei (einmal bestätigen, dabei „Gesamter Bildschirm“ wählen);
+  die Freigabe läuft als Vordergrunddienst weiter, bis sie beendet wird.
+  Für Eingaben die Bedienungshilfe „Remvia Fernsteuerung“ aktivieren.
+  Zugriffsanfragen erscheinen als Dialog bzw. Benachrichtigung mit
+  Sicherheitscode, laufende Sitzungen mit Chat und „Sitzung beenden“.
+- **Verbinden:** ein anderes Gerät per ID (mit Kennwort oder Bestätigung),
+  im LAN oder aus dem Adressbuch steuern. Tippen = Klick, Doppeltippen =
+  Doppelklick, lange drücken = Rechtsklick, Ziehen = Ziehen mit gedrückter
+  Taste, zwei Finger = Mausrad, Spreizen = Zoom. Leiste mit Tastatur,
+  Sondertasten, Bildschirmwahl, Qualität, Einfügen und Chat.
+- **Einstellungen:** Server, Name als Techniker, Anmeldung am Server
+  (Gerätecode), Zugriffsrechte und dauerhaftes Kennwort für dieses Gerät.
+
+Grenzen von Android: Eingaben gehen nur über die Bedienungshilfe, also als
+Tippen und Wischen; rechte Maustaste/Escape = „Zurück“, mittlere Taste/Windows
+= „Startbildschirm“; Text wird direkt ins fokussierte Feld geschrieben (Desktop-
+und Web-Viewer schicken dafür bei Android-Geräten Zeichen statt Tastencodes).
+Die Zwischenablage geht nur vom Techniker zum Gerät. Dateiübertragung bietet
+die App als Viewer noch nicht an.
+
+Selbst bauen (Android-SDK, NDK r27, JDK 17):
+
+```bash
+scripts/build-libvpx.sh android-arm64 libvpx-1.15.0 ~/vpx/arm64-v8a
+```
+
+```bash
+ANDROID_NDK_HOME=… VPX_ANDROID=~/vpx scripts/build-android-libs.sh release arm64-v8a
+```
+
+```bash
+cd android && ./gradlew assembleRelease
+```
+
+Ohne Signaturschlüssel wird die APK mit dem Debug-Schlüssel signiert. Für
+eigene Releases in GitHub die Secrets `ANDROID_KEYSTORE_BASE64`,
+`ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` und `ANDROID_KEY_PASSWORD`
+setzen – sonst lassen sich Updates nicht über eine bestehende Installation
+spielen.
 
 ## Sicherheit
 

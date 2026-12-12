@@ -31,7 +31,7 @@ pub async fn list_dir(path: Option<String>) -> AgentControl {
 async fn list_dir_inner(path: Option<String>) -> Result<AgentControl> {
     let dir = match path {
         Some(p) if !p.is_empty() => PathBuf::from(p),
-        _ => dirs::home_dir().context("kein Home-Verzeichnis")?,
+        _ => crate::config::home_dir().context("kein Home-Verzeichnis")?,
     };
     let dir = tokio::fs::canonicalize(&dir)
         .await

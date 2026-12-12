@@ -2,9 +2,9 @@
 //! Tastatur, Monitore (inkl. „Alle“), Sondertasten, Qualität,
 //! Zwischenablage, Dateien, Chat – per WebRTC oder Relay.
 
-mod decode;
 mod keys;
-pub mod net;
+
+use remvia_client::{decode, net};
 
 use std::{
     collections::HashSet,
@@ -147,6 +147,8 @@ pub struct Viewer {
     quality: usize,
     // Eingaben
     capture: bool,
+    /// Ziel ist Android: druckbare Zeichen als Text statt als Tastencode.
+    android: bool,
     pressed: HashSet<&'static str>,
     mods: [bool; 4],
     last_pos: Option<(f32, f32)>,
@@ -252,6 +254,7 @@ impl Viewer {
             key_tx,
             info: None,
             capture: true,
+            android: false,
             pressed: HashSet::new(),
             mods: [false; 4],
             last_pos: None,
@@ -317,8 +320,9 @@ impl Viewer {
         while let Ok(ev) = self.events.try_recv() {
             match ev {
                 NetEvent::Status(s) => self.status = s,
-                NetEvent::Started { hostname } => {
+                NetEvent::Started { hostname, os } => {
                     self.hostname = hostname;
+                    self.android = os == remvia_proto::Os::Android;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
                         "Remvia – {} ({})",
                         self.hostname,
@@ -615,8 +619,15 @@ impl Viewer {
                         continue;
                     }
                     if let Some(code) = keys::code(physical_key.unwrap_or(key)) {
+                        // Android: Zeichen kommen als Text (Belegung des Viewers).
+                        if self.android && keys::printable(code) && !modifiers.ctrl && !modifiers.command {
+                            continue;
+                        }
                         self.key(code, pressed);
                     }
+                }
+                egui::Event::Text(text) if keys_active && self.android => {
+                    self.input(&InputEvent::Text { text });
                 }
                 // egui fängt Strg+C/X/V ab und meldet sie als eigene Ereignisse.
                 egui::Event::Copy if keys_active => self.tap("KeyC"),

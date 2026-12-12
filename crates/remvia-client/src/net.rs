@@ -51,8 +51,8 @@ pub struct Params {
 
 pub enum NetEvent {
     Status(String),
-    /// Sitzung angelegt; Name des Geräts.
-    Started { hostname: String },
+    /// Sitzung angelegt; Name und Betriebssystem des Geräts.
+    Started { hostname: String, os: remvia_proto::Os },
     /// Verbindung steht; Fingerabdrücke für Anmeldung und Sicherheitscode.
     Secure { agent_fp: String, viewer_fp: String, how: &'static str },
     Control(AgentControl),
@@ -290,7 +290,10 @@ async fn attempt(
     if let Some(t) = &params.token {
         req.headers_mut().insert("Authorization", HeaderValue::from_str(&format!("Bearer {t}"))?);
     }
-    let (ws, _) = tokio_tungstenite::connect_async(req).await.with_context(|| format!("{url} nicht erreichbar"))?;
+    let connector = url.starts_with("wss://").then(crate::tls::connector);
+    let (ws, _) = tokio_tungstenite::connect_async_tls_with_config(req, None, false, connector)
+        .await
+        .with_context(|| format!("{url} nicht erreichbar"))?;
     let (mut ws_tx, mut ws_rx) = ws.split();
     let send = |m: &ViewerToServer| Message::text(serde_json::to_string(m).expect("JSON"));
 
@@ -326,7 +329,7 @@ async fn attempt(
                         let Ok(m) = serde_json::from_str::<ServerToViewer>(t.as_str()) else { continue };
                         match m {
                             ServerToViewer::SessionStarted { session_id, ice_servers, device } => {
-                                out.send(NetEvent::Started { hostname: device.hostname });
+                                out.send(NetEvent::Started { hostname: device.hostname, os: device.os });
                                 if !relay {
                                     rtc.pc = Some(new_peer(ice_servers, int_tx.clone()).await?);
                                 }

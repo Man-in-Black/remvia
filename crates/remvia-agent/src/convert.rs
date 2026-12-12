@@ -9,6 +9,7 @@ pub struct PixelLayout {
     pub b: usize,
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 impl PixelLayout {
     pub const BGRA: Self = Self { bytes_per_pixel: 4, r: 2, g: 1, b: 0 };
     pub const RGBA: Self = Self { bytes_per_pixel: 4, r: 0, g: 1, b: 2 };

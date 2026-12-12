@@ -33,17 +33,27 @@ sha2 = "0.11.3"
 hex = "0.4.3"
 getrandom = "0.4.4"
 rpassword = "7.5.5"
-arboard = { version = "3.7.0", features = ["wayland-data-control"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-native-certs = "0.8"
 rustls-pki-types = "1.16.0"
 ed25519-dalek = "3"
 base64 = "0.23"
+webpki-roots = "1"
 
-# Windows/macOS: Bildschirmaufnahme über scap (WGC bzw. ScreenCaptureKit).
-[target.'cfg(not(target_os = "linux"))'.dependencies]
+[target.'cfg(not(target_os = "android"))'.dependencies]
+arboard = { version = "3.7.0", features = ["wayland-data-control"] }
+
+# Windows/macOS: Bildschirmaufnahme über scap (WGC bzw. ScreenCaptureKit),
+# Eingaben über remvia-input.
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 scap = "0.0.8"
+remvia-input.workspace = true
+
+# scap 0.0.8 passt nur zur API von windows-capture 1.4 (1.5 hat eine neue API).
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-capture = "~1.4.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+remvia-input.workspace = true
 ashpd = { version = "0.14", features = ["screencast", "remote_desktop"] }
 pipewire = "0.8"  # muss zur Version in scap passen (links = "pipewire-0.3")

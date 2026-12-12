@@ -26,12 +26,21 @@
 - [x] Betrieb hinter Cloudflare-Tunnel (Pings, Proxy-Header, Doku)
 - [x] Docker-Image und Compose (optional mit Cloudflare-Tunnel), Image-Build per GitHub Actions
 
+### Etappe 4 – Windows, macOS, Android
+- [x] Windows: Steuerung (SendInput), alle Monitore, DPI-Awareness, ohne Konsolenfenster
+- [x] macOS: ScreenCaptureKit, CGEvent, Prüfung der Bedienungshilfen-Freigabe, App-Bundle
+- [x] Android-App: Viewer (Touch → Maus, Tastatur, Zoom) und fernwartbares Gerät (MediaProjection, Bedienungshilfe)
+- [x] Desktop- und Web-Viewer schicken bei Android-Geräten Zeichen statt Tastencodes
+- [x] CI-Builds für Windows, macOS (arm64, x86_64) und Android, Release bei Tags
+
 ## Offen
 
 ### Plattformen
 - [ ] Linux unter GNOME und X11 testen
-- [ ] Windows: Bild testen, Steuerung (SendInput), Dienst für unbeaufsichtigten Zugriff und UAC
-- [ ] macOS: ScreenCaptureKit, CGEvent, TCC-Rechte
+- [ ] Windows und macOS auf echter Hardware testen
+- [ ] Windows: Dienst für unbeaufsichtigten Zugriff, UAC-Dialoge, Strg+Alt+Entf (SendSAS)
+- [ ] macOS: Signatur mit Developer-ID und Notarisierung
+- [ ] Android: auf echten Geräten testen, Dateiübertragung im Viewer, Ziehen mit fortlaufenden Gesten
 - [ ] Agent: systemd-Unit, Installer (MSI, PKG, DEB/RPM), Code-Signing, Auto-Update
 
 ### Funktionen (Vorbild MeshCentral/RustDesk)

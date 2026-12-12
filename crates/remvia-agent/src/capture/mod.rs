@@ -2,7 +2,10 @@
 //!
 //! - Linux (Wayland und X11): xdg-desktop-portal ScreenCast + PipeWire,
 //!   mit Restore-Token, damit die Freigabe nur einmal bestätigt werden muss.
-//! - Windows/macOS: vorerst über die Bibliothek `scap`.
+//! - Android: MediaProjection in der App, Eingaben über deren
+//!   Bedienungshilfen-Dienst (siehe [`crate::android`]).
+//! - Windows/macOS: `scap` (Windows Graphics Capture bzw. ScreenCaptureKit),
+//!   Eingaben über `remvia-input` (SendInput bzw. CGEvent).
 
 use std::time::Duration;
 
@@ -15,12 +18,14 @@ use crate::convert::PixelLayout;
 /// Eingabe-Events vom Viewer, die die Aufnahme-Sitzung ausführen soll.
 pub type InputReceiver = tokio::sync::mpsc::UnboundedReceiver<InputEvent>;
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(target_os = "android")]
+mod android;
+#[cfg_attr(target_os = "android", allow(dead_code))]
 mod composite;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+mod desktop;
 #[cfg(target_os = "linux")]
 mod portal;
-#[cfg(not(target_os = "linux"))]
-mod scap_backend;
 
 /// Ein unkomprimiertes Bild, wie es von der Aufnahme kommt.
 pub struct RawFrame {
@@ -56,12 +61,12 @@ pub fn open(fps: u32, input: InputReceiver, control: bool) -> Result<Box<dyn Scr
     {
         Ok(Box::new(portal::PortalCapture::open(fps, input, control)?))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
-        if control {
-            tracing::warn!("Fernsteuerung ist unter Windows/macOS noch nicht umgesetzt – nur Ansehen");
-        }
-        drop(input);
-        Ok(Box::new(scap_backend::ScapCapture::open(fps)?))
+        Ok(Box::new(desktop::DesktopCapture::open(fps, input, control)?))
+    }
+    #[cfg(target_os = "android")]
+    {
+        Ok(Box::new(android::AndroidCapture::open(fps, input, control)?))
     }
 }

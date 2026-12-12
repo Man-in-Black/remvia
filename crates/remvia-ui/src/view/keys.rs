@@ -29,6 +29,17 @@ pub fn code(key: Key) -> Option<&'static str> {
     })
 }
 
+/// Tasten, die ein Zeichen erzeugen (abhängig von der Belegung).
+pub fn printable(code: &str) -> bool {
+    code.starts_with("Key")
+        || code.starts_with("Digit")
+        || matches!(
+            code,
+            "Space" | "Minus" | "Equal" | "Comma" | "Period" | "Slash" | "Backslash" | "Semicolon" | "Quote"
+                | "BracketLeft" | "BracketRight" | "Backquote"
+        )
+}
+
 /// Modifikatortasten: egui meldet sie nicht als Tastenereignis, nur als
 /// Zustand. Änderungen werden in Drücken/Loslassen übersetzt.
 type ModifierTest = fn(&Modifiers) -> bool;

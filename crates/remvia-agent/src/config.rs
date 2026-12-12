@@ -1,11 +1,35 @@
 //! Persistente Agent-Konfiguration (`~/.config/remvia/agent.json`).
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::OnceLock};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::PasswordVerifier;
+
+/// Verzeichnisse, die die Plattform vorgibt (Android: App-Verzeichnisse).
+/// Ohne Angabe gelten die üblichen Verzeichnisse des Benutzers.
+#[derive(Debug, Clone)]
+pub struct Dirs {
+    /// Hier liegt `agent.json`.
+    pub config: PathBuf,
+    /// Standard-Zielordner für hochgeladene Dateien.
+    pub upload: PathBuf,
+    /// Startverzeichnis des Dateibrowsers.
+    pub home: PathBuf,
+}
+
+static DIRS: OnceLock<Dirs> = OnceLock::new();
+
+/// Einmal vor dem Laden der Konfiguration aufrufen.
+pub fn set_dirs(dirs: Dirs) {
+    let _ = DIRS.set(dirs);
+}
+
+/// Startverzeichnis für den Dateibrowser.
+pub fn home_dir() -> Option<PathBuf> {
+    DIRS.get().map(|d| d.home.clone()).or_else(dirs::home_dir)
+}
 
 fn yes() -> bool {
     true
@@ -49,6 +73,9 @@ pub struct AgentConfig {
 impl AgentConfig {
     pub fn upload_dir(&self) -> PathBuf {
         self.upload_dir.clone().unwrap_or_else(|| {
+            if let Some(d) = DIRS.get() {
+                return d.upload.clone();
+            }
             dirs::download_dir()
                 .or_else(dirs::home_dir)
                 .unwrap_or_else(|| PathBuf::from("."))
@@ -82,6 +109,9 @@ fn restrict_permissions(path: &std::path::Path) {
 }
 
 pub fn config_path() -> Result<PathBuf> {
+    if let Some(d) = DIRS.get() {
+        return Ok(d.config.join("agent.json"));
+    }
     let dir = dirs::config_dir().context("Konfigurationsverzeichnis nicht gefunden")?;
     Ok(dir.join("remvia").join("agent.json"))
 }

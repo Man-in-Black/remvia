@@ -1532,6 +1532,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ctrlc"
+version = "3.5.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e3856ec917bc75acd6f710368fe26b352b5d274c20642d2c0a3ee620e27f818"
+dependencies = [
+ "dispatch2",
+ "nix 0.31.4",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "ctutils"
 version = "0.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1742,6 +1753,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
 dependencies = [
  "bitflags 2.13.2",
+ "block2 0.6.2",
+ "libc",
  "objc2 0.6.5",
 ]
 
@@ -5276,6 +5289,7 @@ dependencies = [
  "pbkdf2",
  "pipewire",
  "remvia-core",
+ "remvia-input",
  "remvia-proto",
  "rpassword",
  "rtc",
@@ -5291,6 +5305,48 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "webpki-roots",
+ "webrtc",
+ "windows-capture",
+]
+
+[[package]]
+name = "remvia-android"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "hex",
+ "jni-sys 0.3.1",
+ "remvia-agent",
+ "remvia-client",
+ "remvia-core",
+ "remvia-proto",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "remvia-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bytes",
+ "env-libvpx-sys",
+ "futures-util",
+ "remvia-core",
+ "remvia-proto",
+ "rtc",
+ "rustls",
+ "rustls-native-certs",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "webpki-roots",
  "webrtc",
 ]
 
@@ -5310,6 +5366,17 @@ dependencies = [
  "remvia-proto",
  "serde",
  "sha2 0.11.3",
+]
+
+[[package]]
+name = "remvia-input"
+version = "0.1.0"
+dependencies = [
+ "core-foundation 0.9.4",
+ "core-graphics",
+ "remvia-proto",
+ "tracing",
+ "windows 0.58.0",
 ]
 
 [[package]]
@@ -5359,25 +5426,18 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arboard",
- "async-trait",
- "base64 0.23.1",
  "bytes",
  "clap",
  "dirs",
  "eframe",
- "env-libvpx-sys",
- "futures-util",
  "hex",
+ "remvia-client",
  "remvia-core",
  "remvia-proto",
- "rtc",
  "rustls",
  "serde",
  "serde_json",
- "tokio",
- "tokio-tungstenite 0.30.0",
  "ureq",
- "webrtc",
 ]
 
 [[package]]
@@ -5931,7 +5991,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7999,10 +8059,12 @@ dependencies = [
 
 [[package]]
 name = "windows-capture"
-version = "1.5.0"
+version = "1.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a4df73e95feddb9ec1a7e9c2ca6323b8c97d5eeeff78d28f1eccdf19c882b24"
+checksum = "59d10b4be8b907c7055bc7270dd68d2b920978ffacc1599dcb563a79f0e68d16"
 dependencies = [
+ "clap",
+ "ctrlc",
  "parking_lot",
  "rayon",
  "thiserror 2.0.21",

@@ -3,17 +3,18 @@
 //! Unter Linux nutzt arboard das Wayland-Data-Control-Protokoll bzw. X11/
 //! XWayland; so ist kein Fensterfokus nötig.
 
-use std::{
-    sync::mpsc::{self, RecvTimeoutError},
-    time::Duration,
-};
+use std::sync::mpsc;
+#[cfg(not(target_os = "android"))]
+use std::{sync::mpsc::RecvTimeoutError, time::Duration};
 
 use tokio::sync::mpsc::UnboundedSender;
+#[cfg(not(target_os = "android"))]
 use tracing::{debug, warn};
 
 /// Größere Inhalte werden nicht synchronisiert.
 const MAX_LEN: usize = 1024 * 1024;
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 enum Cmd {
     Set(String),
     Enable(bool),
@@ -46,6 +47,18 @@ impl ClipboardSync {
     }
 }
 
+/// Android: Apps im Hintergrund dürfen die Zwischenablage nicht lesen;
+/// Text vom Viewer setzt die App.
+#[cfg(target_os = "android")]
+fn run(rx: mpsc::Receiver<Cmd>, _changed: UnboundedSender<String>) {
+    while let Ok(cmd) = rx.recv() {
+        if let Cmd::Set(text) = cmd {
+            crate::android::set_clipboard(&text);
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
 fn run(rx: mpsc::Receiver<Cmd>, changed: UnboundedSender<String>) {
     let mut cb = match arboard::Clipboard::new() {
         Ok(cb) => cb,

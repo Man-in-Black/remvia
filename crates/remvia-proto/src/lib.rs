@@ -63,6 +63,9 @@ pub enum Os {
     Windows,
     Linux,
     Macos,
+    Android,
+    /// Auch für künftige, hier noch unbekannte Systeme.
+    #[serde(other)]
     Other,
 }
 
@@ -74,6 +77,8 @@ impl Os {
             Os::Linux
         } else if cfg!(target_os = "macos") {
             Os::Macos
+        } else if cfg!(target_os = "android") {
+            Os::Android
         } else {
             Os::Other
         }
@@ -480,6 +485,12 @@ pub struct UiConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_os_is_other() {
+        assert_eq!(serde_json::from_str::<Os>(r#""android""#).unwrap(), Os::Android);
+        assert_eq!(serde_json::from_str::<Os>(r#""haiku""#).unwrap(), Os::Other);
+    }
 
     #[test]
     fn viewer_connect_json() {

@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_description">Erlaubt einem Techniker, dieses Gerät während einer von Ihnen zugelassenen Remvia-Sitzung zu bedienen (Tippen, Wischen, Texteingabe). Ohne laufende Sitzung macht der Dienst nichts.</string>
+</resources>

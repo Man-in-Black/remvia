@@ -78,7 +78,7 @@ let current = null;
 // ---------------------------------------------------------------- Hilfen
 
 const formatId = (id) => id.replace(/(\d{3})(?=\d)/g, "$1 ");
-const osName = (os) => ({ windows: "Windows", linux: "Linux", macos: "macOS" })[os] ?? os;
+const osName = (os) => ({ windows: "Windows", linux: "Linux", macos: "macOS", android: "Android" })[os] ?? os;
 const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
 const unhex = (s) => new Uint8Array(s.match(/../g).map((h) => parseInt(h, 16)));
 const enc = new TextEncoder();
@@ -1161,11 +1161,19 @@ for (const el of [ui.video, ui.canvas]) {
     if (e.code === "KeyV" && (e.ctrlKey || e.metaKey) && ui.clipToggle.checked) {
       await pushLocalClipboard();
     }
+    // Android kennt keine Tastencodes: druckbare Zeichen als Text senden,
+    // damit die Tastaturbelegung des Viewers gilt.
+    const printable = e.key.length === 1 && (!(e.ctrlKey || e.altKey || e.metaKey) || e.getModifierState("AltGraph"));
+    if (current?.device?.os === "android" && printable) {
+      sendInput({ type: "text", text: e.key });
+      return;
+    }
     pressedKeys.add(e.code);
     sendInput({ type: "key", code: e.code, down: true });
   });
   el.addEventListener("keyup", (e) => {
     e.preventDefault();
+    if (current?.device?.os === "android" && !pressedKeys.has(e.code)) return;
     pressedKeys.delete(e.code);
     sendInput({ type: "key", code: e.code, down: false });
   });
