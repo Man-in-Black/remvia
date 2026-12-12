@@ -117,7 +117,9 @@ jobs:
           retention-days: 30
 
   android:
-    runs-on: ubuntu-latest
+    # Feste Version: bindgen 0.68 (aus env-libvpx-sys) erzeugt mit libclang 21
+    # leere Strukturen (vpx_codec_enc_cfg); mit libclang 18 klappt es.
+    runs-on: ubuntu-24.04
     env:
       NDK_VERSION: "27.2.12479018"
       # Optional: Release-Signatur (sonst Debug-Schlüssel des Runners).
@@ -134,7 +136,8 @@ jobs:
           java-version: "17"
       - name: NDK und libclang
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq libclang-dev
+          sudo apt-get update -qq && sudo apt-get install -y -qq libclang-18-dev
+          echo "LIBCLANG_PATH=/usr/lib/llvm-18/lib" >> "$GITHUB_ENV"
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;${NDK_VERSION}" > /dev/null
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
       - name: libvpx aus dem Cache
