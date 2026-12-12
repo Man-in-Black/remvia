@@ -264,3 +264,7 @@ spielen.
   - Origin-Prüfung bei ändernden Anfragen.
   - Content-Security-Policy.
 - **Uploads:** Hochgeladene Dateien landen nur im Upload-Ordner, Dateinamen werden bereinigt.
+
+## Lizenz
+
+Remvia steht unter der [Apache License 2.0](LICENSE).

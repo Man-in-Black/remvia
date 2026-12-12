@@ -4,6 +4,7 @@ description = "Remvia: Tastencodes, Bildschirm-Geometrie und Eingabe-Injektion f
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 remvia-proto.workspace = true

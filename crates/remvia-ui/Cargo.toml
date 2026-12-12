@@ -4,6 +4,7 @@ description = "Remvia: Dialoge und Sitzungsfenster auf dem ferngewarteten Rechne
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 anyhow = "1.0.105"
