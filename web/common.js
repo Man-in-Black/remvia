@@ -68,7 +68,7 @@ export async function renderTopbar(active) {
   } catch {
     info = { server_name: "Remvia", user: null };
   }
-  const brand = el("a", { class: "brand", href: "/" }, el("span", { class: "logo", text: "◆" }), ` ${info.server_name}`);
+  const brand = el("a", { class: "brand", href: "/" }, el("img", { class: "logo", src: "/remvia.svg", alt: "" }), info.server_name);
   const nav = el("nav", { class: "nav" });
   const link = (href, text, key) => el("a", { href, text, class: key === active ? "active" : "" });
   nav.append(link("/", "Verbinden", "connect"));

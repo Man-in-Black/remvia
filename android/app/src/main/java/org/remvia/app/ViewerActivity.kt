@@ -7,6 +7,7 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
+import android.os.Build
 import android.os.Bundle
 import android.text.InputType
 import android.view.GestureDetector
@@ -104,7 +105,7 @@ class ViewerActivity : Activity() {
     // ---------------------------------------------------------------- Oberfläche
 
     private fun buildUi() {
-        root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        root = FrameLayout(this).apply { setBackgroundColor(getColor(R.color.viewer_bg)) }
         video = TextureView(this)
         root.addView(video, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         video.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
@@ -121,8 +122,9 @@ class ViewerActivity : Activity() {
         }
 
         status = TextView(this).apply {
-            setTextColor(Color.WHITE)
-            textSize = 16f
+            setTextColor(getColor(R.color.viewer_muted))
+            textSize = 15f
+            typeface = inter(true)
             gravity = Gravity.CENTER
             text = "Verbinde …"
         }
@@ -133,9 +135,15 @@ class ViewerActivity : Activity() {
 
         toolbar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(Color.argb(170, 0, 0, 0))
+            gravity = Gravity.CENTER_VERTICAL
+            val p = dp(8)
+            setPadding(p, p, p, p)
         }
-        val scroll = HorizontalScrollView(this).apply { addView(toolbar) }
+        val scroll = HorizontalScrollView(this).apply {
+            addView(toolbar)
+            setBackgroundColor(getColor(R.color.viewer_bar))
+            isHorizontalScrollBarEnabled = false
+        }
         root.addView(scroll, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP))
         addTool("Tastatur") { showKeyboard() }
         addTool("Tasten") { specialKeys(it) }
@@ -144,7 +152,7 @@ class ViewerActivity : Activity() {
         addTool("Einfügen") { pasteClipboard() }
         addTool("Chat") { showChat() }
         addTool("1:1") { zoom = 1f; panX = 0f; panY = 0f; applyTransform() }
-        addTool("Trennen") { finish() }
+        addTool("Trennen", danger = true) { finish() }
 
         root.setOnTouchListener { _, e -> onTouch(e); true }
         setContentView(root)
@@ -155,15 +163,35 @@ class ViewerActivity : Activity() {
         }
     }
 
-    private fun addTool(label: String, action: (View) -> Unit) {
-        val b = Button(this).apply {
+    private fun addTool(label: String, danger: Boolean = false, action: (View) -> Unit) {
+        val b = TextView(this).apply {
             text = label
-            isAllCaps = false
-            setTextColor(Color.WHITE)
-            setBackgroundColor(Color.TRANSPARENT)
+            textSize = 13.5f
+            typeface = inter(true)
+            setTextColor(if (danger) Color.WHITE else getColor(R.color.viewer_text))
+            background = getDrawable(if (danger) R.drawable.viewer_tool_danger else R.drawable.viewer_tool)
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            isClickable = true
+            isFocusable = true
             setOnClickListener { action(it) }
         }
-        toolbar.addView(b)
+        val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        lp.marginEnd = dp(6)
+        toolbar.addView(b, lp)
+    }
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    /** Eingabefeld im Dialog mit Abstand zum Rand. */
+    private fun padded(v: View): View = FrameLayout(this).apply {
+        setPadding(dp(20), dp(4), dp(20), 0)
+        addView(v)
+    }
+
+    private fun inter(semibold: Boolean): android.graphics.Typeface {
+        val family = resources.getFont(R.font.inter)
+        return if (Build.VERSION.SDK_INT >= 28) android.graphics.Typeface.create(family, if (semibold) 600 else 400, false)
+        else android.graphics.Typeface.create(family, if (semibold) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
     }
 
     /** Bild eingepasst (Letterbox), dazu Zoom und Verschiebung. */
@@ -254,6 +282,7 @@ class ViewerActivity : Activity() {
     private fun askPassword(message: String?, canConfirm: Boolean = false) {
         val input = EditText(this).apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            typeface = inter(false) // Passwortfelder nehmen sonst Monospace
             hint = "Kennwort"
         }
         val msg = buildString {
@@ -264,7 +293,7 @@ class ViewerActivity : Activity() {
         authDialog = AlertDialog.Builder(this)
             .setTitle("Anmeldung an ${hostname.ifBlank { formatId(deviceId) }}")
             .setMessage(msg)
-            .setView(input)
+            .setView(padded(input))
             .setPositiveButton("Anmelden") { _, _ -> send(JSONObject().put("t", "password").put("password", input.text.toString())) }
             .setNegativeButton("Abbrechen") { _, _ -> finish() }
             .apply { if (canConfirm) setNeutralButton("Am Gerät bestätigen") { _, _ -> send(JSONObject().put("t", "confirm")) } }
@@ -477,11 +506,11 @@ class ViewerActivity : Activity() {
     }
 
     private fun showChat() {
-        val input = EditText(this).apply { hint = "Nachricht"; setSingleLine() }
+        val input = EditText(this).apply { hint = "Nachricht"; setSingleLine(); typeface = inter(false) }
         AlertDialog.Builder(this)
             .setTitle("Chat mit ${hostname.ifBlank { "dem Gerät" }}")
             .setMessage(chat.takeLast(15).joinToString("\n").ifEmpty { "Noch keine Nachrichten." })
-            .setView(input)
+            .setView(padded(input))
             .setPositiveButton("Senden") { _, _ ->
                 val t = input.text.toString().trim()
                 if (t.isNotEmpty()) {

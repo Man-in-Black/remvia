@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Remvia-Logo, gleiche Geometrie wie crates/remvia-ui/assets/remvia.svg -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="64dp" android:height="64dp" android:viewportWidth="64" android:viewportHeight="64">
+    <path android:pathData="M16,2h32a14,14 0,0 1,14 14v32a14,14 0,0 1,-14 14h-32a14,14 0,0 1,-14 -14v-32a14,14 0,0 1,14 -14z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:type="linear" android:startX="32" android:startY="2" android:endX="32" android:endY="62"
+                android:startColor="#7A92FF" android:endColor="#4362F0" />
+        </aapt:attr>
+    </path>
+    <path android:strokeColor="#FFFFFFFF" android:strokeWidth="4"
+        android:pathData="M18,15h28a5,5 0,0 1,5 5v17a5,5 0,0 1,-5 5h-28a5,5 0,0 1,-5 -5v-17a5,5 0,0 1,5 -5z" />
+    <path android:strokeColor="#FFFFFFFF" android:strokeWidth="4" android:strokeLineCap="round" android:pathData="M23,49h18" />
+    <path android:fillColor="#FFFFFFFF" android:pathData="M30,42h4v6h-4z" />
+    <path android:fillColor="#FFFFFFFF" android:pathData="M28,18L28,35L31.5,32.7L34.3,38.6L37.8,36.3L35,30.4L40.4,30.4Z" />
+</vector>

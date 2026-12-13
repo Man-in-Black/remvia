@@ -896,6 +896,8 @@ function openPanel(which) {
   ui.panel.hidden = false;
   ui.panelChat.hidden = which !== "chat";
   ui.panelFiles.hidden = which !== "files";
+  ui.btnChat.classList.toggle("active", which === "chat");
+  ui.btnFiles.classList.toggle("active", which === "files");
   if (which === "chat") {
     current.unread = 0;
     ui.chatBadge.hidden = true;
@@ -905,6 +907,8 @@ function openPanel(which) {
 }
 function closePanel() {
   ui.panel.hidden = true;
+  ui.btnChat.classList.remove("active");
+  ui.btnFiles.classList.remove("active");
   surface().focus();
 }
 const panelOpen = (which) => !ui.panel.hidden && !(which === "chat" ? ui.panelChat : ui.panelFiles).hidden;

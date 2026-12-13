@@ -9,8 +9,10 @@ import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
@@ -18,14 +20,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -47,19 +48,14 @@ class MainActivity : ComponentActivity() {
     private val notifyPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         prefs = Prefs(this)
         if (Build.VERSION.SDK_INT >= 33) notifyPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         setContent {
-            MaterialTheme(colorScheme = if (isSystemInDarkThemeCompat()) darkColorScheme() else lightColorScheme()) {
-                App()
-            }
+            RemviaTheme { App() }
         }
     }
-
-    private fun isSystemInDarkThemeCompat(): Boolean =
-        (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
-            android.content.res.Configuration.UI_MODE_NIGHT_YES
 
     fun startShare() {
         val mpm = getSystemService(MediaProjectionManager::class.java)
@@ -78,18 +74,36 @@ class MainActivity : ComponentActivity() {
         startActivity(i)
     }
 
-    @OptIn(ExperimentalMaterial3Api::class)
     @Composable
     private fun App() {
         var tab by rememberSaveable { mutableIntStateOf(0) }
         val confirms by AgentBridge.confirms.collectAsStateWithLifecycle()
+        val home by AgentBridge.home.collectAsStateWithLifecycle()
         Scaffold(
-            topBar = { TopAppBar(title = { Text("Remvia") }) },
+            containerColor = pal.bg,
+            topBar = {
+                Row(
+                    Modifier.fillMaxWidth().background(pal.bg).statusBarsPadding().padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Logo(30.dp)
+                    Text("Remvia", fontSize = 20.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                    if (home.online) Pill("Bereit", pal.success) else Pill("Offline", pal.danger)
+                }
+            },
             bottomBar = {
-                NavigationBar {
-                    NavigationBarItem(tab == 0, { tab = 0 }, { Icon(Icons.Default.Home, null) }, label = { Text("Dieses Gerät") })
-                    NavigationBarItem(tab == 1, { tab = 1 }, { Icon(Icons.Default.PlayArrow, null) }, label = { Text("Verbinden") })
-                    NavigationBarItem(tab == 2, { tab = 2 }, { Icon(Icons.Default.Settings, null) }, label = { Text("Einstellungen") })
+                Column {
+                    Divider()
+                    NavigationBar(containerColor = pal.surface, tonalElevation = 0.dp) {
+                        val colors = NavigationBarItemDefaults.colors(
+                            selectedIconColor = pal.accent, selectedTextColor = pal.text, indicatorColor = pal.accent.copy(alpha = 0.16f),
+                            unselectedIconColor = pal.muted, unselectedTextColor = pal.muted,
+                        )
+                        NavigationBarItem(tab == 0, { tab = 0 }, { Icon(Icons.Default.Home, null) }, label = { Text("Dieses Gerät") }, colors = colors)
+                        NavigationBarItem(tab == 1, { tab = 1 }, { Icon(Icons.Default.PlayArrow, null) }, label = { Text("Verbinden") }, colors = colors)
+                        NavigationBarItem(tab == 2, { tab = 2 }, { Icon(Icons.Default.Settings, null) }, label = { Text("Einstellungen") }, colors = colors)
+                    }
                 }
             },
         ) { pad ->
@@ -101,18 +115,33 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        confirms.firstOrNull()?.let { c ->
-            AlertDialog(
-                onDismissRequest = {},
-                title = { Text("Fernzugriff zulassen?") },
-                text = {
-                    Text("${c.viewer} möchte diesen Bildschirm sehen und steuern.\n\nSicherheitscode: ${c.code}\n\n" +
-                        "Lassen Sie den Zugriff nur zu, wenn der Techniker Ihnen denselben Code nennt.")
-                },
-                confirmButton = { TextButton({ AgentBridge.answer(c.id, true) }) { Text("Zulassen") } },
-                dismissButton = { TextButton({ AgentBridge.answer(c.id, false) }) { Text("Ablehnen") } },
-            )
-        }
+        confirms.firstOrNull()?.let { c -> ConfirmDialog(c) }
+    }
+
+    @Composable
+    private fun ConfirmDialog(c: AgentBridge.Confirm) {
+        AlertDialog(
+            onDismissRequest = {},
+            containerColor = pal.surface,
+            shape = RoundedCornerShape(16.dp),
+            icon = { Logo(40.dp) },
+            title = { Text("Fernwartungs-Anfrage", fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("${c.viewer} möchte diesen Bildschirm sehen und steuern.", color = pal.muted)
+                    Column(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(pal.subtle).padding(12.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Section("Sicherheitscode")
+                        Digits(c.code, size = 30)
+                    }
+                    Hint("Lassen Sie den Zugriff nur zu, wenn der Techniker Ihnen denselben Code nennt.")
+                }
+            },
+            confirmButton = { PrimaryButton("Zulassen", wide = false) { AgentBridge.answer(c.id, true) } },
+            dismissButton = { SoftButton("Ablehnen", Modifier.heightIn(min = 44.dp)) { AgentBridge.answer(c.id, false) } },
+        )
     }
 
     // ---------------------------------------------------------------- Dieses Gerät
@@ -126,55 +155,68 @@ class MainActivity : ComponentActivity() {
         LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { inputOn = InputService.isEnabled(this@MainActivity) }
 
         Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            ElevatedCard(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(16.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Ihre ID", style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
-                        AssistChip({}, { Text(if (home.online) "Online" else "Offline") })
-                    }
-                    Text(formatId(home.deviceId).ifEmpty { "…" }, fontSize = 34.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
-                    Spacer(Modifier.height(8.dp))
-                    Text("Einmal-Kennwort", style = MaterialTheme.typography.labelLarge)
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(home.otp ?: "…", fontSize = 24.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.weight(1f))
-                        IconButton({ AgentBridge.newOtp() }) { Icon(Icons.Default.Refresh, "Neues Kennwort") }
-                    }
-                }
-            }
-            ElevatedCard(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Bildschirmfreigabe", style = MaterialTheme.typography.titleMedium)
-                    Text(if (sharing) "Aktiv – Techniker können nach Ihrer Zustimmung (oder mit Kennwort) zusehen."
-                        else "Aus – ohne Freigabe sieht ein Techniker kein Bild.")
-                    if (sharing) OutlinedButton({ stopShare() }) { Text("Freigabe beenden") }
-                    else Button({ startShare() }) { Text("Freigabe starten") }
-                    HorizontalDivider()
-                    Text("Fernsteuerung", style = MaterialTheme.typography.titleMedium)
-                    Text(if (inputOn) "Aktiv – Tippen, Wischen und Texteingabe sind möglich."
-                        else "Für Eingaben die Bedienungshilfe „Remvia Fernsteuerung“ aktivieren.")
-                    if (!inputOn) OutlinedButton({ startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }) {
-                        Text("Bedienungshilfe öffnen")
-                    }
-                }
-            }
             sessions.forEach { s -> SessionCard(s) }
+            Hint("Nennen Sie diese Daten Ihrem Techniker.")
+            RCard {
+                Section("Ihre ID")
+                Digits(formatId(home.deviceId).ifEmpty { "…" }, size = 30)
+                Divider()
+                Section("Einmal-Kennwort")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Digits(home.otp ?: "······", Modifier.weight(1f), size = 30)
+                    SoftButton("Neu") { AgentBridge.newOtp() }
+                }
+                Hint("Gilt für eine Sitzung und wird danach automatisch erneuert.")
+            }
+            RCard {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Bildschirmfreigabe", fontWeight = FontWeight.SemiBold, fontSize = 16.sp, modifier = Modifier.weight(1f))
+                    if (sharing) Pill("Aktiv", pal.success) else Pill("Aus", pal.faint)
+                }
+                Hint(if (sharing) "Techniker können nach Ihrer Zustimmung (oder mit Kennwort) zusehen."
+                    else "Ohne Freigabe sieht ein Techniker kein Bild.")
+                if (sharing) SoftButton("Freigabe beenden", Modifier.fillMaxWidth(), danger = true) { stopShare() }
+                else PrimaryButton("Freigabe starten") { startShare() }
+                Divider()
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Fernsteuerung", fontWeight = FontWeight.SemiBold, fontSize = 16.sp, modifier = Modifier.weight(1f))
+                    if (inputOn) Pill("Aktiv", pal.success) else Pill("Aus", pal.faint)
+                }
+                Hint(if (inputOn) "Tippen, Wischen und Texteingabe sind möglich."
+                    else "Für Eingaben die Bedienungshilfe „Remvia Fernsteuerung“ aktivieren.")
+                if (!inputOn) SoftButton("Bedienungshilfe öffnen", Modifier.fillMaxWidth()) {
+                    startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                }
+            }
+            home.config?.let { c ->
+                RCard {
+                    Section("So kann zugegriffen werden")
+                    CheckLine(true, "Mit dem Einmal-Kennwort")
+                    CheckLine(c.optBoolean("password_set"), "Mit dem dauerhaften Kennwort")
+                    CheckLine(c.optBoolean("confirm"), "Nach Ihrer Bestätigung am Gerät")
+                }
+            }
         }
     }
 
     @Composable
     private fun SessionCard(s: AgentBridge.Session) {
         var msg by remember { mutableStateOf("") }
-        ElevatedCard(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("Fernzugriff durch ${s.viewer}", style = MaterialTheme.typography.titleMedium)
-                s.chat.takeLast(8).forEach { (mine, text) -> Text((if (mine) "Sie: " else "${s.viewer}: ") + text) }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(msg, { msg = it }, Modifier.weight(1f), placeholder = { Text("Nachricht") }, singleLine = true)
-                    TextButton({ if (msg.isNotBlank()) { AgentBridge.chat(s.id, msg.trim()); msg = "" } }) { Text("Senden") }
+        RCard {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Pill("Live", pal.danger)
+                Column(Modifier.weight(1f)) {
+                    Text("Fernwartung aktiv", fontWeight = FontWeight.SemiBold)
+                    Hint(s.viewer)
                 }
-                Button({ AgentBridge.endSession(s.id) }, colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)) {
-                    Text("Sitzung beenden")
-                }
+                SoftButton("Beenden", danger = true) { AgentBridge.endSession(s.id) }
+            }
+            if (s.chat.isNotEmpty()) Divider()
+            s.chat.takeLast(8).forEach { (mine, text) -> Bubble(mine, if (mine) "Sie" else s.viewer, text) }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(msg, { msg = it }, Modifier.weight(1f), placeholder = { Text("Nachricht an den Techniker …") },
+                    singleLine = true, shape = RoundedCornerShape(10.dp))
+                PrimaryButton("Senden", wide = false) { if (msg.isNotBlank()) { AgentBridge.chat(s.id, msg.trim()); msg = "" } }
             }
         }
     }
@@ -223,64 +265,66 @@ class MainActivity : ComponentActivity() {
 
         Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (prefs.server.isBlank()) {
-                Text("Bitte zuerst unter „Einstellungen“ den Server eintragen. Geräte im LAN gehen auch ohne Server.",
-                    color = MaterialTheme.colorScheme.error)
+                Hint("Bitte zuerst unter „Einstellungen“ den Server eintragen. Geräte im LAN gehen auch ohne Server.", color = pal.danger)
             }
-            OutlinedTextField(id, { id = it }, Modifier.fillMaxWidth(), label = { Text("Geräte-ID") }, singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
-            OutlinedTextField(pw, { pw = it }, Modifier.fillMaxWidth(), label = { Text("Kennwort (optional)") }, singleLine = true,
-                visualTransformation = PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(relay, { relay = it; prefs.alwaysRelay = it })
-                Text("Immer über den Server (Relay)")
-            }
-            Button({ openViewer(id, pw.ifBlank { null }) }, enabled = id.count { it.isDigit() } == 9 && prefs.server.isNotBlank()) {
-                Text("Verbinden")
-            }
-            HorizontalDivider()
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Im lokalen Netz", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                TextButton({
-                    searching = true
-                    thread {
-                        val arr = org.json.JSONArray(Native.discoverLan(1500))
-                        val list = (0 until arr.length()).map {
-                            val o = arr.getJSONObject(it)
-                            Found(o.optString("device_id"), o.optString("hostname"), "ws://${o.optString("ip")}:${o.optInt("port")}")
-                        }
-                        runOnUiThread { lan = list; searching = false }
-                    }
-                }, enabled = !searching) { Text(if (searching) "Suche …" else "Suchen") }
-            }
-            lan?.let { list ->
-                if (list.isEmpty()) Text("Keine Geräte gefunden (am Gerät muss „LAN-Zugriff“ an sein).")
-                list.forEach { f -> DeviceRow(f.name, formatId(f.id) + " · " + f.server.removePrefix("ws://")) { openViewer(f.id, pw.ifBlank { null }, f.server, f.name) } }
-            }
-            if (prefs.token != null) {
-                HorizontalDivider()
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Adressbuch", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                    IconButton({ loadBook() }) { Icon(Icons.Default.Refresh, "Aktualisieren") }
-                }
-                bookError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                book?.forEach { f -> DeviceRow(f.name, formatId(f.id) + if (f.online) " · online" else " · offline") { openViewer(f.id, null, null, f.name) } }
+            RCard {
+                Text("Mit einem Gerät verbinden", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                Hint("Ohne Kennwort wird am anderen Gerät eine Bestätigung angefragt.")
+                OutlinedTextField(id, { id = it }, Modifier.fillMaxWidth(), label = { Text("Geräte-ID") }, singleLine = true,
+                    shape = RoundedCornerShape(10.dp), textStyle = LocalTextStyle.current.copy(fontSize = 18.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.sp),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+                OutlinedTextField(pw, { pw = it }, Modifier.fillMaxWidth(), label = { Text("Kennwort (optional)") }, singleLine = true,
+                    shape = RoundedCornerShape(10.dp), visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+                SettingRow("Immer über den Server", "Relay, z. B. bei strenger Firewall", relay) { relay = it; prefs.alwaysRelay = it }
+                PrimaryButton("Verbinden", enabled = id.count { it.isDigit() } == 9 && prefs.server.isNotBlank()) { openViewer(id, pw.ifBlank { null }) }
             }
             if (recent.isNotEmpty()) {
-                HorizontalDivider()
-                Text("Zuletzt verbunden", style = MaterialTheme.typography.titleMedium)
-                recent.forEach { r -> DeviceRow(r.name.ifBlank { formatId(r.deviceId) }, formatId(r.deviceId)) { openViewer(r.deviceId, null, null, r.name) } }
+                RCard {
+                    Section("Zuletzt verbunden")
+                    recent.forEachIndexed { i, r ->
+                        if (i > 0) Divider()
+                        DeviceRow(r.name.ifBlank { "Gerät" }, formatId(r.deviceId)) { openViewer(r.deviceId, null, null, r.name) }
+                    }
+                }
+            }
+            if (prefs.token != null) {
+                RCard {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Section("Adressbuch", Modifier.weight(1f))
+                        SoftButton("Aktualisieren") { loadBook() }
+                    }
+                    bookError?.let { Hint(it, color = pal.danger) }
+                    if (book?.isEmpty() == true) Hint("Noch keine Geräte im Adressbuch.")
+                    book?.forEachIndexed { i, f ->
+                        if (i > 0) Divider()
+                        DeviceRow(f.name, formatId(f.id), online = f.online, enabled = f.online) { openViewer(f.id, null, null, f.name) }
+                    }
+                }
+            }
+            RCard {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Section("Im lokalen Netz", Modifier.weight(1f))
+                    if (searching) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                    else SoftButton("Geräte suchen") {
+                        searching = true
+                        thread {
+                            val arr = org.json.JSONArray(Native.discoverLan(1500))
+                            val list = (0 until arr.length()).map {
+                                val o = arr.getJSONObject(it)
+                                Found(o.optString("device_id"), o.optString("hostname"), "ws://${o.optString("ip")}:${o.optInt("port")}")
+                            }
+                            runOnUiThread { lan = list; searching = false }
+                        }
+                    }
+                }
+                Hint("Ohne Server: Geräte im selben Netz, auf denen Direktverbindungen aktiviert sind.")
+                lan?.let { list ->
+                    if (list.isEmpty()) Hint("Keine Geräte gefunden.")
+                    list.forEach { f -> DeviceRow(f.name, formatId(f.id) + " · " + f.server.removePrefix("ws://"), online = true) { openViewer(f.id, pw.ifBlank { null }, f.server, f.name) } }
+                }
             }
         }
-    }
-
-    @Composable
-    private fun DeviceRow(title: String, subtitle: String, onClick: () -> Unit) {
-        ListItem(
-            headlineContent = { Text(title) },
-            supportingContent = { Text(subtitle) },
-            modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
-        )
     }
 
     // ---------------------------------------------------------------- Einstellungen
@@ -295,76 +339,85 @@ class MainActivity : ComponentActivity() {
         var user by remember { mutableStateOf(prefs.username) }
         var login by remember { mutableStateOf<String?>(null) }
 
-        Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            home.result?.let { (ok, text) ->
-                Text(text, color = if (ok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
-            }
-            Text("Server", style = MaterialTheme.typography.titleMedium)
-            OutlinedTextField(server, { server = it }, Modifier.fillMaxWidth(), label = { Text("https://remote.example.org") }, singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
-            Button({
-                val s = Api.httpBase(server)
-                prefs.server = s
-                server = s
-                if (s.isNotBlank()) AgentBridge.setServer(s)
-            }) { Text("Speichern") }
-            cfg?.let { Text("Dieses Gerät verbindet sich mit: ${it.optString("server")}", style = MaterialTheme.typography.bodySmall) }
-
-            HorizontalDivider()
-            Text("Als Techniker", style = MaterialTheme.typography.titleMedium)
-            OutlinedTextField(name, { name = it; prefs.viewerName = it }, Modifier.fillMaxWidth(), label = { Text("Ihr Name (für das Gegenüber)") }, singleLine = true)
-            if (user != null) {
-                Text("Angemeldet als $user")
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton({
-                        val t = prefs.token
-                        val base = Api.httpBase(prefs.server)
-                        thread { runCatching { Api.request("POST", "$base/api/logout", t, JSONObject()) } }
-                        prefs.token = null; prefs.username = null; user = null
-                    }) { Text("Abmelden") }
-                    OutlinedButton({ prefs.token?.let { AgentBridge.claim(it) } }) { Text("Gerät meinem Konto zuordnen") }
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            home.result?.let { (ok, text) -> Hint(text, color = if (ok) pal.success else pal.danger) }
+            RCard {
+                Section("Zugriff auf dieses Gerät")
+                if (cfg == null) Hint("Agent startet …")
+                cfg?.let { c ->
+                    SettingRow("Bestätigung am Gerät", "Techniker können ohne Kennwort anfragen, Sie lassen den Zugriff zu.", c.optBoolean("confirm")) { AgentBridge.setOption("confirm", it) }
+                    Divider()
+                    SettingRow("Zwischenablage", "Text vom Techniker auf dieses Gerät übernehmen.", c.optBoolean("clipboard")) { AgentBridge.setOption("clipboard", it) }
+                    Divider()
+                    SettingRow("Dateiübertragung", "Techniker dürfen Dateien senden und abrufen.", c.optBoolean("files")) { AgentBridge.setOption("files", it) }
+                    Divider()
+                    SettingRow("Direktzugriff im LAN", "Andere Remvia-Clients im Netz können sich ohne Server verbinden.", c.optBoolean("lan")) { AgentBridge.setOption("lan", it) }
+                    Hint("Upload-Ordner: ${c.optString("upload_dir")}")
                 }
-            } else {
-                login?.let { Text(it) }
-                Button({ startLogin { msg, u -> runOnUiThread { login = msg; if (u != null) user = u } } }, enabled = prefs.server.isNotBlank()) {
-                    Text("Am Server anmelden")
+                if (Build.VERSION.SDK_INT >= 30 && !AgentBridge.hasAllFiles()) {
+                    Divider()
+                    Hint("Für Dateibrowser und Uploads im gemeinsamen Speicher (wirkt nach Neustart der App).")
+                    SoftButton("Zugriff auf alle Dateien erlauben", Modifier.fillMaxWidth()) {
+                        startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")))
+                    }
                 }
             }
-
-            HorizontalDivider()
-            Text("Zugriff auf dieses Gerät", style = MaterialTheme.typography.titleMedium)
-            if (cfg == null) Text("Agent startet …")
             cfg?.let { c ->
-                Toggle("Bestätigung am Gerät erlauben", c.optBoolean("confirm")) { AgentBridge.setOption("confirm", it) }
-                Toggle("Zwischenablage (Techniker → Gerät)", c.optBoolean("clipboard")) { AgentBridge.setOption("clipboard", it) }
-                Toggle("Dateiübertragung", c.optBoolean("files")) { AgentBridge.setOption("files", it) }
-                Toggle("Direktzugriff im LAN (ohne Server)", c.optBoolean("lan")) { AgentBridge.setOption("lan", it) }
-                Text("Dauerhaftes Kennwort: " + if (c.optBoolean("password_set")) "gesetzt" else "nicht gesetzt")
-                OutlinedTextField(password, { password = it }, Modifier.fillMaxWidth(), label = { Text("Neues Kennwort (unbeaufsichtigter Zugriff)") },
-                    singleLine = true, visualTransformation = PasswordVisualTransformation())
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button({ AgentBridge.setPassword(password); password = "" }, enabled = password.length >= 8) { Text("Setzen") }
-                    if (c.optBoolean("password_set")) OutlinedButton({ AgentBridge.setPassword(null) }) { Text("Entfernen") }
+                RCard {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Section("Dauerhaftes Kennwort", Modifier.weight(1f))
+                        if (c.optBoolean("password_set")) Pill("Gesetzt", pal.success) else Pill("Nicht gesetzt", pal.faint)
+                    }
+                    Hint("Für unbeaufsichtigten Zugriff auf dieses Gerät.")
+                    OutlinedTextField(password, { password = it }, Modifier.fillMaxWidth(), label = { Text("Neues Kennwort (mind. 8 Zeichen)") },
+                        singleLine = true, shape = RoundedCornerShape(10.dp), visualTransformation = PasswordVisualTransformation())
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        PrimaryButton("Kennwort setzen", wide = false, enabled = password.length >= 8) { AgentBridge.setPassword(password); password = "" }
+                        if (c.optBoolean("password_set")) SoftButton("Entfernen", Modifier.heightIn(min = 44.dp), danger = true) { AgentBridge.setPassword(null) }
+                    }
                 }
-                Text("Upload-Ordner: ${c.optString("upload_dir")}", style = MaterialTheme.typography.bodySmall)
             }
-            if (Build.VERSION.SDK_INT >= 30 && !AgentBridge.hasAllFiles()) {
-                OutlinedButton({
-                    startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")))
-                }) { Text("Zugriff auf alle Dateien erlauben") }
-                Text("Ermöglicht Dateibrowser und Uploads im gemeinsamen Speicher (wirkt nach Neustart der App).",
-                    style = MaterialTheme.typography.bodySmall)
+            RCard {
+                Section("Server")
+                OutlinedTextField(server, { server = it }, Modifier.fillMaxWidth(), label = { Text("https://remote.example.org") }, singleLine = true,
+                    shape = RoundedCornerShape(10.dp), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
+                PrimaryButton("Speichern") {
+                    val s = Api.httpBase(server)
+                    prefs.server = s
+                    server = s
+                    if (s.isNotBlank()) AgentBridge.setServer(s)
+                }
+                cfg?.let { Hint("Dieses Gerät verbindet sich mit: ${it.optString("server")}") }
             }
-            HorizontalDivider()
-            Text("Remvia ${packageManager.getPackageInfo(packageName, 0).versionName}", style = MaterialTheme.typography.bodySmall)
-        }
-    }
-
-    @Composable
-    private fun Toggle(label: String, value: Boolean, onChange: (Boolean) -> Unit) {
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            Text(label, Modifier.weight(1f))
-            Switch(value, onChange)
+            RCard {
+                Section("Als Techniker")
+                OutlinedTextField(name, { name = it; prefs.viewerName = it }, Modifier.fillMaxWidth(), label = { Text("Ihr Name (für das Gegenüber)") },
+                    singleLine = true, shape = RoundedCornerShape(10.dp))
+                if (user != null) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Avatar(user ?: "")
+                        Column(Modifier.weight(1f)) {
+                            Text(user ?: "", fontWeight = FontWeight.SemiBold)
+                            Hint("Am Server angemeldet")
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SoftButton("Abmelden") {
+                            val t = prefs.token
+                            val base = Api.httpBase(prefs.server)
+                            thread { runCatching { Api.request("POST", "$base/api/logout", t, JSONObject()) } }
+                            prefs.token = null; prefs.username = null; user = null
+                        }
+                        SoftButton("Gerät meinem Konto zuordnen") { prefs.token?.let { AgentBridge.claim(it) } }
+                    }
+                } else {
+                    login?.let { Hint(it) }
+                    PrimaryButton("Am Server anmelden", enabled = prefs.server.isNotBlank()) {
+                        startLogin { msg, u -> runOnUiThread { login = msg; if (u != null) user = u } }
+                    }
+                }
+            }
+            Hint("Remvia ${packageManager.getPackageInfo(packageName, 0).versionName}", Modifier.align(Alignment.CenterHorizontally))
         }
     }
 
