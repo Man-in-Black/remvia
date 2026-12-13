@@ -4,6 +4,11 @@
 //!   bereinigt, vorhandene Dateien werden nicht überschrieben.
 //! - Download (Gerät → Viewer): beliebige Datei, die das Benutzerkonto lesen
 //!   darf – nur in einer angemeldeten Sitzung.
+//!
+//! Dateisystemzugriffe laufen über [`with_fs`]: im Windows-Dienst mit der
+//! Identität des an der Konsole angemeldeten Benutzers (nicht als SYSTEM),
+//! sonst als der Benutzer des Agents. Ist im Dienstmodus niemand
+//! angemeldet, gibt es keinen Dateizugriff.
 
 use std::path::{Path, PathBuf};
 
@@ -17,6 +22,36 @@ use tokio::{
 
 use crate::link::{send_file_msg, DynLink};
 
+/// Ordner des Benutzers, in dessen Namen auf Dateien zugegriffen wird.
+struct FsUser {
+    home: Option<PathBuf>,
+    upload: PathBuf,
+}
+
+/// Führt blockierende Dateisystemarbeit im Namen des richtigen Benutzers aus.
+async fn with_fs<T: Send + 'static>(f: impl FnOnce(&FsUser) -> Result<T> + Send + 'static) -> Result<T> {
+    #[cfg(windows)]
+    if crate::winsvc::console().is_some() {
+        let token = crate::winsvc::console_user_token()
+            .context("Niemand am Gerät angemeldet – Dateizugriff erst nach der Anmeldung möglich")?;
+        return tokio::task::spawn_blocking(move || {
+            let user = FsUser {
+                home: remvia_win::folders::profile(&token),
+                upload: remvia_win::folders::downloads(&token)
+                    .or_else(|| remvia_win::folders::profile(&token).map(|p| p.join("Downloads")))
+                    .context("Downloads-Ordner des Benutzers unbekannt")?
+                    .join("Remvia"),
+            };
+            remvia_win::security::impersonate(&token, || f(&user))?
+        })
+        .await?;
+    }
+    tokio::task::spawn_blocking(move || {
+        f(&FsUser { home: crate::config::home_dir(), upload: crate::config::default_upload_dir() })
+    })
+    .await?
+}
+
 // ------------------------------------------------------------------ Verzeichnisse
 
 pub async fn list_dir(path: Option<String>) -> AgentControl {
@@ -29,19 +64,21 @@ pub async fn list_dir(path: Option<String>) -> AgentControl {
 }
 
 async fn list_dir_inner(path: Option<String>) -> Result<AgentControl> {
+    with_fs(move |user| list_dir_sync(path, user)).await
+}
+
+fn list_dir_sync(path: Option<String>, user: &FsUser) -> Result<AgentControl> {
     let dir = match path {
         Some(p) if !p.is_empty() => PathBuf::from(p),
-        _ => crate::config::home_dir().context("kein Home-Verzeichnis")?,
+        _ => user.home.clone().context("kein Home-Verzeichnis")?,
     };
-    let dir = tokio::fs::canonicalize(&dir)
-        .await
-        .with_context(|| format!("{} nicht gefunden", dir.display()))?;
+    let dir = std::fs::canonicalize(&dir).with_context(|| format!("{} nicht gefunden", dir.display()))?;
 
     let mut entries = Vec::new();
-    let mut rd = tokio::fs::read_dir(&dir).await?;
-    while let Some(e) = rd.next_entry().await? {
+    for e in std::fs::read_dir(&dir)? {
+        let Ok(e) = e else { continue };
         let name = e.file_name().to_string_lossy().into_owned();
-        let Ok(meta) = e.metadata().await else { continue };
+        let Ok(meta) = e.metadata() else { continue };
         entries.push(DirEntry {
             name,
             is_dir: meta.is_dir(),
@@ -73,15 +110,20 @@ pub async fn send_file(link: DynLink, id: u32, path: String) {
 
 async fn send_file_inner(link: &DynLink, id: u32, path: &str) -> Result<()> {
     let path = PathBuf::from(path);
-    let meta = tokio::fs::metadata(&path).await.context("Datei nicht gefunden")?;
-    if !meta.is_file() {
-        bail!("Nur Dateien können heruntergeladen werden");
-    }
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "datei".into());
-    let mut file = File::open(&path).await.context("Datei nicht lesbar")?;
+    // Öffnen mit den Rechten des Benutzers; gelesen wird danach über das Handle.
+    let (file, meta) = with_fs(move |_| {
+        let meta = std::fs::metadata(&path).context("Datei nicht gefunden")?;
+        if !meta.is_file() {
+            bail!("Nur Dateien können heruntergeladen werden");
+        }
+        Ok((std::fs::File::open(&path).context("Datei nicht lesbar")?, meta))
+    })
+    .await?;
+    let mut file = File::from_std(file);
 
     send_file_msg(link.as_ref(), &FileMessage::Start { id, name, size: meta.len() }).await?;
     let mut buf = vec![0u8; FILE_CHUNK_SIZE];
@@ -138,13 +180,18 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
 }
 
 impl Upload {
-    pub async fn begin(dir: &Path, id: u32, name: &str, size: u64) -> Result<Self> {
-        tokio::fs::create_dir_all(dir)
-            .await
-            .with_context(|| format!("Ordner {} nicht anlegbar", dir.display()))?;
-        let path = unique_path(dir, &sanitize_name(name));
-        let file = File::create(&path).await.context("Datei nicht anlegbar")?;
-        Ok(Self { id, path, file, expected: size, written: 0 })
+    /// `dir`: eingestellter Zielordner, sonst Downloads/Remvia des Benutzers.
+    pub async fn begin(dir: Option<PathBuf>, id: u32, name: &str, size: u64) -> Result<Self> {
+        let name = sanitize_name(name);
+        let (path, file) = with_fs(move |user| {
+            let dir = dir.unwrap_or_else(|| user.upload.clone());
+            std::fs::create_dir_all(&dir).with_context(|| format!("Ordner {} nicht anlegbar", dir.display()))?;
+            let path = unique_path(&dir, &name);
+            let file = std::fs::File::create(&path).context("Datei nicht anlegbar")?;
+            Ok((path, file))
+        })
+        .await?;
+        Ok(Self { id, path, file: File::from_std(file), expected: size, written: 0 })
     }
 
     pub async fn write(&mut self, data: &[u8]) -> Result<()> {
@@ -159,7 +206,8 @@ impl Upload {
     pub async fn finish(mut self) -> Result<PathBuf> {
         self.file.flush().await?;
         if self.written != self.expected {
-            let _ = tokio::fs::remove_file(&self.path).await;
+            drop(self.file);
+            remove(self.path).await;
             bail!("Unvollständig: {} von {} Bytes", self.written, self.expected);
         }
         Ok(self.path)
@@ -168,8 +216,12 @@ impl Upload {
     /// Abbruch: Teildatei löschen.
     pub async fn abort(self) {
         drop(self.file);
-        let _ = tokio::fs::remove_file(&self.path).await;
+        remove(self.path).await;
     }
+}
+
+async fn remove(path: PathBuf) {
+    let _ = with_fs(move |_| Ok(std::fs::remove_file(&path)?)).await;
 }
 
 #[cfg(test)]
@@ -189,12 +241,12 @@ mod tests {
     #[tokio::test]
     async fn upload_and_unique_names() {
         let dir = std::env::temp_dir().join(format!("remvia-test-{}", std::process::id()));
-        let mut up = Upload::begin(&dir, 1, "a.txt", 3).await.unwrap();
+        let mut up = Upload::begin(Some(dir.clone()), 1, "a.txt", 3).await.unwrap();
         up.write(b"abc").await.unwrap();
         let p1 = up.finish().await.unwrap();
         assert_eq!(std::fs::read(&p1).unwrap(), b"abc");
 
-        let up2 = Upload::begin(&dir, 2, "a.txt", 1).await.unwrap();
+        let up2 = Upload::begin(Some(dir.clone()), 2, "a.txt", 1).await.unwrap();
         assert!(up2.path.ends_with("a (1).txt"));
         assert!(up2.finish().await.is_err()); // 0 von 1 Bytes
         assert!(!dir.join("a (1).txt").exists());

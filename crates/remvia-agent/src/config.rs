@@ -26,6 +26,17 @@ pub fn set_dirs(dirs: Dirs) {
     let _ = DIRS.set(dirs);
 }
 
+/// Standard-Zielordner für Uploads (Downloads/Remvia).
+pub fn default_upload_dir() -> PathBuf {
+    if let Some(d) = DIRS.get() {
+        return d.upload.clone();
+    }
+    dirs::download_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Remvia")
+}
+
 /// Startverzeichnis für den Dateibrowser.
 pub fn home_dir() -> Option<PathBuf> {
     DIRS.get().map(|d| d.home.clone()).or_else(dirs::home_dir)
@@ -83,15 +94,7 @@ pub struct AgentConfig {
 
 impl AgentConfig {
     pub fn upload_dir(&self) -> PathBuf {
-        self.upload_dir.clone().unwrap_or_else(|| {
-            if let Some(d) = DIRS.get() {
-                return d.upload.clone();
-            }
-            dirs::download_dir()
-                .or_else(dirs::home_dir)
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join("Remvia")
-        })
+        self.upload_dir.clone().unwrap_or_else(default_upload_dir)
     }
 
     pub fn save(&self) -> Result<()> {

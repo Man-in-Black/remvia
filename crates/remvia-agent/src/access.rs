@@ -135,7 +135,7 @@ impl Access {
     }
 
     pub fn password_possible(&self) -> bool {
-        self.config.borrow().password.is_some() || self.otp.lock().unwrap().is_some()
+        self.config.borrow().password.is_some() || (self.otp.lock().unwrap().is_some() && attended())
     }
 
     /// Dauerhaftes Kennwort gesetzt (unbeaufsichtigter Zugriff).
@@ -144,7 +144,7 @@ impl Access {
     }
 
     pub fn confirm_possible(&self) -> bool {
-        self.config.borrow().allow_confirm
+        self.config.borrow().allow_confirm && attended()
     }
 
     pub fn salt_hex(&self) -> String {
@@ -175,12 +175,23 @@ impl Access {
             }
         }
         if let Some(v) = self.otp.lock().unwrap().as_ref() {
-            if v.verify(message, response) {
+            if attended() && v.verify(message, response) {
                 return Some(Method::OneTime);
             }
         }
         None
     }
+}
+
+/// Sitzt jemand am Gerät, der das Einmal-Kennwort sieht bzw. bestätigen
+/// kann? Im Windows-Dienst nur, wenn an der Konsole jemand angemeldet ist;
+/// sonst gilt allein das dauerhafte Kennwort.
+fn attended() -> bool {
+    #[cfg(windows)]
+    if let Some(c) = crate::winsvc::console() {
+        return c.borrow().user.is_some();
+    }
+    true
 }
 
 fn keys_for(config: &AgentConfig) -> (Vec<u8>, u32) {

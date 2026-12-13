@@ -12,6 +12,8 @@
 use std::path::PathBuf;
 
 use anyhow::{bail, Result};
+#[cfg(windows)]
+use anyhow::Context;
 use clap::{Parser, Subcommand};
 use remvia_agent::{
     auth::PasswordVerifier,
@@ -72,6 +74,29 @@ enum Cmd {
     },
     /// Aktuelle Einstellungen anzeigen.
     Status,
+    /// Windows-Dienst für unbeaufsichtigten Zugriff verwalten
+    /// (Administratorrechte nötig).
+    #[cfg(windows)]
+    Service {
+        #[command(subcommand)]
+        action: ServiceCmd,
+    },
+    /// Intern: Helfer des Dienstes in der Konsolen-Sitzung.
+    #[cfg(windows)]
+    #[command(hide = true)]
+    Helper,
+}
+
+#[cfg(windows)]
+#[derive(Subcommand, Debug)]
+enum ServiceCmd {
+    /// Dienst einrichten und starten; übernimmt die Konfiguration dieses Benutzers.
+    Install,
+    /// Dienst stoppen und entfernen.
+    Uninstall,
+    /// Intern: wird vom Dienst-Steuermanager aufgerufen.
+    #[command(hide = true)]
+    Run,
 }
 
 #[derive(clap::Args, Debug)]
@@ -114,20 +139,137 @@ struct Args {
     no_window: bool,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    #[cfg(windows)]
-    remvia_input::attach_parent_console();
+fn main() -> Result<()> {
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     remvia_input::prepare_process();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("info,webrtc=warn,rtc=warn,rtc_dtls=error,rtc_mdns=error")),
-        )
-        .init();
+    // Dienst und Helfer: stdin/stdout sind die Pipe bzw. ungenutzt, keine
+    // Konsole anhängen. Sonst Ausgaben in die Konsole des Aufrufers.
+    #[cfg(windows)]
+    {
+        let args: Vec<_> = std::env::args_os().skip(1).take(2).collect();
+        let internal = args.first().is_some_and(|a| a == "helper")
+            || (args.first().is_some_and(|a| a == "service") && args.get(1).is_some_and(|a| a == "run"));
+        if !internal {
+            remvia_input::attach_parent_console();
+        }
+    }
     // macOS hängt beim Start aus dem Finder teils `-psn_…` an.
     let cli = Cli::parse_from(std::env::args_os().filter(|a| !a.to_string_lossy().starts_with("-psn_")));
+
+    #[cfg(windows)]
+    match &cli.cmd {
+        Some(Cmd::Service { action: ServiceCmd::Run }) => {
+            // Erst die Ordner absichern, dann hineinschreiben.
+            let dirs = remvia_agent::winsvc::prepare_dirs();
+            init_logging(Some(remvia_agent::winsvc::log_dir().join("agent.log")));
+            if let Err(e) = dirs {
+                tracing::error!("{e:#}");
+                return Err(e);
+            }
+            return remvia_agent::winsvc::run_dispatcher(windows_service_main);
+        }
+        Some(Cmd::Helper) => {
+            init_logging(Some(remvia_agent::winsvc::log_dir().join("helper.log")));
+            let rt = tokio::runtime::Runtime::new()?;
+            let res = rt.block_on(remvia_agent::helper::run_process());
+            rt.shutdown_timeout(std::time::Duration::from_secs(1));
+            return res;
+        }
+        _ => {}
+    }
+    init_logging(None);
+    tokio::runtime::Runtime::new()?.block_on(async_main(cli))
+}
+
+const LOG_FILTER: &str = "info,webrtc=warn,rtc=warn,rtc_dtls=error,rtc_mdns=error";
+
+/// Log nach stderr oder (Dienst, Helfer) in eine Datei; die vorige bleibt als `.1`.
+fn init_logging(file: Option<PathBuf>) {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(LOG_FILTER));
+    let file = file.and_then(|path| {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::rename(&path, path.with_extension("log.1"));
+        std::fs::File::create(&path).ok()
+    });
+    match file {
+        Some(f) => tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(f))
+            .init(),
+        None => tracing_subscriber::fmt().with_env_filter(filter).init(),
+    }
+}
+
+/// Der Windows-Dienst: Konfiguration aus `%ProgramData%\Remvia`, Fenster
+/// als angemeldeter Benutzer, Aufnahme über den Helfer.
+#[cfg(windows)]
+fn windows_service_main(ctx: remvia_win::service::ServiceContext) -> Result<()> {
+    remvia_agent::winsvc::use_machine_config()?;
+    let rt = tokio::runtime::Runtime::new()?;
+    let remvia_win::service::ServiceContext { mut stop, session_changes } = ctx;
+    let res = rt.block_on(async move {
+        remvia_agent::winsvc::start(session_changes);
+        let raise = std::sync::Arc::new(tokio::sync::Notify::new());
+        if let Err(e) = remvia_agent::winsvc::listen_raise(raise.clone()) {
+            tracing::warn!("Hauptfenster auf Anfrage zeigen: {e:#}");
+        }
+        let cfg = config::load_or_create()?;
+        let opts = service::Options {
+            server: None,
+            ca_cert: None,
+            video: VideoSettings {
+                source: SourceKind::Screen,
+                fps: 30,
+                bitrate_kbps: 4000,
+                max_width: 1920,
+                control: true,
+            },
+            // Fenster laufen als angemeldeter Benutzer (siehe winsvc).
+            show_window: true,
+            hostname: None,
+            raise: Some(raise),
+            force_show: false,
+        };
+        tokio::select! {
+            res = service::run_service(cfg, opts) => res,
+            _ = stop.wait_for(|s| *s) => {
+                tracing::info!("Dienst wird gestoppt");
+                Ok(())
+            }
+        }
+    });
+    rt.shutdown_timeout(std::time::Duration::from_secs(2));
+    res
+}
+
+async fn async_main(cli: Cli) -> Result<()> {
+    // Dienst einrichten/entfernen braucht keine (womöglich defekte) Konfiguration.
+    #[cfg(windows)]
+    match &cli.cmd {
+        Some(Cmd::Service { action: ServiceCmd::Install }) => return remvia_agent::winsvc::install(),
+        Some(Cmd::Service { action: ServiceCmd::Uninstall }) => return remvia_agent::winsvc::uninstall(),
+        _ => {}
+    }
+    #[cfg(windows)]
+    if cli.cmd.is_none() && remvia_agent::winsvc::service_running() {
+        // Remvia läuft als Dienst; ein zweiter Agent mit derselben Geräte-ID
+        // würde sich mit ihm um die Server-Verbindung streiten. Stattdessen
+        // zeigt der Dienst sein Hauptfenster.
+        tracing::info!("Remvia läuft als Dienst – dessen Hauptfenster wird angezeigt");
+        if let Err(e) = remvia_agent::winsvc::signal_raise().await {
+            tracing::warn!("{e:#}");
+        }
+        return Ok(());
+    }
+    #[cfg(windows)]
+    if cli.cmd.is_some() && remvia_agent::winsvc::service_running() {
+        // Verwaltungsbefehle wirken auf die Konfiguration des Dienstes.
+        remvia_agent::winsvc::use_machine_config()
+            .context("Konfiguration des Dienstes (Administratorrechte nötig)")?;
+    }
     let mut cfg = config::load_or_create()?;
     if let Some(cmd) = cli.cmd {
         return manage(cmd, &mut cfg);
@@ -243,6 +385,8 @@ fn manage(cmd: Cmd, cfg: &mut config::AgentConfig) -> Result<()> {
             }
         }
         Cmd::Status => print_status(cfg),
+        #[cfg(windows)]
+        Cmd::Service { .. } | Cmd::Helper => unreachable!("vorher behandelt"),
     }
     Ok(())
 }

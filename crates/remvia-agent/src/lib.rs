@@ -10,15 +10,21 @@ mod convert;
 mod encoder;
 mod files;
 #[cfg(not(target_os = "android"))]
+pub mod helper;
+#[cfg(not(target_os = "android"))]
 pub mod instance;
 #[cfg(target_os = "linux")]
 use remvia_input::keymap;
+mod ipc;
 mod lan;
 mod link;
+mod remote;
 pub mod service;
 mod session;
 mod ui;
 pub mod video;
+#[cfg(windows)]
+pub mod winsvc;
 
 #[cfg(target_os = "android")]
 pub mod android;

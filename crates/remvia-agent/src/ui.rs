@@ -93,6 +93,22 @@ pub async fn confirm(viewer: &str, code: &str, timeout: Duration) -> Result<bool
     {
         return Ok(crate::android::confirm(viewer, code, timeout).await);
     }
+    // Windows-Dienst: Dialog als angemeldeter Benutzer in der Konsolen-Sitzung.
+    #[cfg(windows)]
+    if crate::winsvc::console().is_some() {
+        let secs = timeout.as_secs().to_string();
+        let sp = crate::winsvc::spawn_user_ui(&["confirm", "--viewer", viewer, "--code", code, "--timeout", &secs])
+            .await
+            .context("Bestätigungsdialog konnte nicht gestartet werden")?;
+        let status = tokio::time::timeout(timeout + Duration::from_secs(5), sp.child.wait())
+            .await
+            .context("Bestätigungsdialog reagiert nicht")??;
+        return match status {
+            0 => Ok(true),
+            1 => Ok(false),
+            other => bail!("Bestätigungsdialog fehlgeschlagen (Exit-Code {other})"),
+        };
+    }
     #[allow(unreachable_code)]
     let mut child = ui_command()?
         .args(["confirm", "--viewer", viewer, "--code", code])
@@ -141,8 +157,13 @@ pub struct Window {
     io: Io,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Io {
     Process { child: Child, stdin: Option<ChildStdin> },
+    /// Windows-Dienst: Fenster als angemeldeter Benutzer, über eine Task
+    /// angesprochen (`None` = schließen).
+    #[cfg(windows)]
+    Remote { tx: mpsc::UnboundedSender<Option<String>>, done: tokio::sync::oneshot::Receiver<()> },
     /// Android: Fenster der App, über die Brücke angesprochen.
     #[cfg(target_os = "android")]
     Bridge(u64),
@@ -153,6 +174,13 @@ impl Window {
         #[cfg(target_os = "android")]
         {
             return Ok(Self { io: Io::Bridge(crate::android::open_window(args, events)) });
+        }
+        #[cfg(windows)]
+        if crate::winsvc::console().is_some() {
+            if crate::winsvc::console_user_token().is_none() {
+                bail!("Niemand am Gerät angemeldet");
+            }
+            return Ok(Self { io: remote_window(args, events) });
         }
         #[allow(unreachable_code)]
         let mut child = ui_command()?
@@ -200,6 +228,14 @@ impl Window {
     async fn send(&mut self, line: &Line) {
         let stdin = match &mut self.io {
             Io::Process { stdin, .. } => stdin,
+            #[cfg(windows)]
+            Io::Remote { tx, .. } => {
+                if let Ok(mut json) = serde_json::to_string(line) {
+                    json.push('\n');
+                    let _ = tx.send(Some(json));
+                }
+                return;
+            }
             #[cfg(target_os = "android")]
             Io::Bridge(id) => {
                 crate::android::window_line(*id, line);
@@ -249,8 +285,65 @@ impl Window {
                     let _ = child.kill().await;
                 }
             }
+            #[cfg(windows)]
+            Io::Remote { tx, done } => {
+                let _ = tx.send(None);
+                let _ = tokio::time::timeout(Duration::from_secs(3), done).await;
+            }
             #[cfg(target_os = "android")]
             Io::Bridge(id) => crate::android::close_window(id),
         }
     }
+}
+
+/// Windows-Dienst: startet das Fenster als angemeldeter Benutzer und
+/// vermittelt zwischen Pipe und [`Window`].
+#[cfg(windows)]
+fn remote_window(args: &[&str], events: mpsc::UnboundedSender<UiEvent>) -> Io {
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    let (tx, mut rx) = mpsc::unbounded_channel::<Option<String>>();
+    let (done_tx, done) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let sp = match crate::winsvc::spawn_user_ui(&refs).await {
+            Ok(sp) => sp,
+            Err(e) => {
+                warn!("Fenster konnte nicht gestartet werden: {e:#}");
+                let _ = events.send(UiEvent::Closed);
+                let _ = done_tx.send(());
+                return;
+            }
+        };
+        let mut writer = sp.stdin;
+        let mut lines = BufReader::new(sp.stdout).lines();
+        loop {
+            tokio::select! {
+                line = lines.next_line() => match line {
+                    Ok(Some(line)) => {
+                        if let Some(ev) = parse_event(&line) {
+                            if events.send(ev).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    _ => {
+                        let _ = events.send(UiEvent::Closed);
+                        break;
+                    }
+                },
+                cmd = rx.recv() => match cmd {
+                    Some(Some(line)) => {
+                        if let Err(e) = writer.write_all(line.as_bytes()).await {
+                            warn!("Fenster nicht erreichbar: {e}");
+                        }
+                    }
+                    // Schließen (oder Window verworfen).
+                    _ => break,
+                },
+            }
+        }
+        sp.child.kill();
+        let _ = done_tx.send(());
+    });
+    Io::Remote { tx, done }
 }

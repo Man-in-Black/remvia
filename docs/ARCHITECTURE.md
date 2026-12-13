@@ -30,11 +30,19 @@
   - Linux: xdg-desktop-portal (RemoteDesktop + ScreenCast) + PipeWire, mehrere Monitore. „Alle Monitore“ setzt die Bilder zu einer Leinwand zusammen (`composite.rs`); Mauspositionen werden auf den richtigen Monitor zurückgerechnet.
   - Windows/macOS (`desktop.rs`): scap (Windows Graphics Capture bzw. ScreenCaptureKit), ein Aufnahme-Thread je Monitor, „Alle Monitore“ ebenfalls über `composite.rs`. Eingaben über `remvia-input`: `SendInput` mit Scancodes bzw. `CGEvent` mit macOS-Keycodes, Text per Unicode.
   - Android (`android.rs`): Bilder kommen von der App (MediaProjection), Eingaben gehen an ihren Bedienungshilfen-Dienst.
+  - Windows-Dienst (`system.rs`): DXGI Desktop Duplication bzw. GDI aus `remvia-win`. Aufnahme- und Eingabe-Threads hängen sich bei jedem Wechsel an den Eingabe-Desktop (Default ↔ Winlogon), läuft nur im Helfer.
 - **Bibliothek und Programm:** `lib.rs`/`service.rs` enthalten den Dienst (Server-Verbindung, Sitzungen, Hauptfenster, LAN), `main.rs` nur Kommandozeile und Verwaltung. Unter Android startet die App den Dienst; `android.rs` ist die Brücke (JSON-Nachrichten per Poll, Fenster und Dialoge übernimmt die App).
 - **Encoding:** VP8 (libvpx), Echtzeit, Bildschirminhalte, Schlüsselbild auf Anforderung.
 - **Sitzung** (`session.rs`): ein Akteur je Sitzung. Der Transport ist über `link.rs` abstrahiert (WebRTC oder Relay).
 - **Zugang** (`access.rs`): dauerhaftes Kennwort, Einmal-Kennwort, Bestätigung, Sperre nach Fehlversuchen. Die Konfiguration ist zur Laufzeit änderbar; das Hauptfenster ändert sie über den Agent.
 - **LAN** (`lan.rs`): optionaler Mini-Server mit dem `/ws/viewer`-Protokoll für genau dieses Gerät, Gerätesuche per UDP.
+- **Windows-Dienst** (`winsvc.rs`, `helper.rs`, `remote.rs`, `ipc.rs`; Win32-Teile in `crates/remvia-win`). Bei Installation für alle Benutzer läuft der Agent als Dienst „Remvia“ (LocalSystem, Sitzung 0, Konfiguration in `%ProgramData%\Remvia`).
+  - Der Dienst hält Server-Verbindung, LAN und Sitzungen und beobachtet die Konsolen-Sitzung (`remvia_win::console`).
+  - Je Viewer-Sitzung startet er `remvia-agent helper` als SYSTEM in der Konsolen-Sitzung (`remvia_win::spawn`: Token mit `TokenSessionId`, private Pipe als stdin/stdout, Job-Objekt). Der Helfer betreibt die normale `VideoPipeline` plus Zwischenablage. `RemotePipeline` im Dienst hat dieselbe Schnittstelle wie die lokale Pipeline und startet den Helfer neu, wenn die Konsolen-Sitzung wechselt; der Viewer bleibt verbunden.
+  - Protokoll (`ipc.rs`): Rahmen `Art | Länge | Daten`, Steuernachrichten als JSON, VP8-Bilder roh.
+  - Strg+Alt+Entf: Der Helfer erkennt die Tastenfolge und meldet sie, der Dienst ruft `SendSAS` auf (Richtlinie `SoftwareSASGeneration`, setzt der Installer).
+  - Fenster (`remvia-ui`) startet der Dienst mit dem Token des angemeldeten Benutzers, nie als SYSTEM. Dateizugriffe laufen per Identitätswechsel als dieser Benutzer; Einstellungen ändern darf nur ein Administrator.
+  - Ein vom Benutzer gestarteter `remvia-agent.exe` startet keinen zweiten Agent, sondern bittet den Dienst über `\\.\pipe\remvia-service`, das Hauptfenster zu zeigen.
 
 ### remvia-ui
 - **`home`:** Hauptfenster mit den Reitern Dieses Gerät, Verbinden, Adressbuch und Einstellungen. Spricht mit dem Agent über JSON-Zeilen auf stdin/stdout (`UiLine`) und mit dem Server per HTTP (Client-Login, Adressbuch).

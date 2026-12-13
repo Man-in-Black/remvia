@@ -74,6 +74,18 @@ mod composite;
 mod desktop;
 #[cfg(target_os = "linux")]
 mod portal;
+#[cfg(windows)]
+mod system;
+
+/// Windows-Helfer: Aufnahme als SYSTEM über DXGI/GDI statt WGC.
+#[cfg(windows)]
+static SYSTEM_CAPTURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Im Helfer des Windows-Dienstes einmal beim Start aufrufen.
+#[cfg(windows)]
+pub fn use_system_capture() {
+    SYSTEM_CAPTURE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Ein unkomprimiertes Bild, wie es von der Aufnahme kommt.
 pub struct RawFrame {
@@ -83,6 +95,16 @@ pub struct RawFrame {
     /// Bytes pro Zeile in `data`.
     pub stride: usize,
     pub layout: PixelLayout,
+}
+
+/// Meldungen der Aufnahme außer der Reihe.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub enum CaptureEvent {
+    /// Hinweis für den Viewer (z. B. Gerät gesperrt).
+    Notice(String),
+    /// Bildschirme haben sich geändert; [`ScreenCapture::monitors`] und
+    /// [`ScreenCapture::current_monitor`] neu abfragen.
+    MonitorsChanged,
 }
 
 pub trait ScreenCapture {
@@ -99,6 +121,11 @@ pub trait ScreenCapture {
     /// Wechselt den übertragenen Bildschirm; [`remvia_proto::ALL_MONITORS`]
     /// überträgt alle zusammen.
     fn select_monitor(&mut self, index: u32) -> Result<()>;
+
+    /// Nächste angefallene Meldung, nach jedem [`Self::next_frame`] abholen.
+    fn poll_event(&mut self) -> Option<CaptureEvent> {
+        None
+    }
 }
 
 /// Öffnet die Bildschirmaufnahme. Kann blockieren, bis der Benutzer die
@@ -108,6 +135,11 @@ pub fn open(fps: u32, input: InputReceiver, control: bool) -> Result<Box<dyn Scr
     #[cfg(target_os = "linux")]
     {
         Ok(Box::new(portal::PortalCapture::open(fps, input, control)?))
+    }
+    #[cfg(windows)]
+    if SYSTEM_CAPTURE.load(std::sync::atomic::Ordering::Relaxed) {
+        let _ = fps;
+        return Ok(Box::new(system::SystemCapture::open(input, control)?));
     }
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     {

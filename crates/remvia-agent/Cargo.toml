@@ -53,6 +53,7 @@ remvia-input.workspace = true
 # scap 0.0.8 passt nur zur API von windows-capture 1.4 (1.5 hat eine neue API).
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-capture = "~1.4.3"
+remvia-win.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 remvia-input.workspace = true

@@ -55,8 +55,35 @@ use crate::{
     files::{self, Upload},
     link::{send_control, send_file_msg, DynLink, RelayLink, RelayOut, WebRtcLink},
     ui::{self, UiEvent},
-    video::{Channels, EncodedFrame, VideoCommand, VideoEvent, VideoPipeline, VideoSettings},
+    video::{ClipboardCommand, Channels, EncodedFrame, VideoCommand, VideoEvent, VideoPipeline, VideoSettings},
 };
+
+/// Zwischenablage: hier im Prozess oder (Windows-Dienst) im Helfer in der
+/// Konsolen-Sitzung, angesprochen über die Video-Pipeline.
+enum Clipboard {
+    Local(ClipboardSync),
+    Remote(std::sync::mpsc::Sender<VideoCommand>),
+}
+
+impl Clipboard {
+    fn set_enabled(&self, enabled: bool) {
+        match self {
+            Self::Local(cb) => cb.set_enabled(enabled),
+            Self::Remote(tx) => {
+                let _ = tx.send(VideoCommand::Clipboard(ClipboardCommand::Enable(enabled)));
+            }
+        }
+    }
+
+    fn set(&self, text: String) {
+        match self {
+            Self::Local(cb) => cb.set(text),
+            Self::Remote(tx) => {
+                let _ = tx.send(VideoCommand::Clipboard(ClipboardCommand::Set(text)));
+            }
+        }
+    }
+}
 
 const VP8_PAYLOAD_TYPE: u8 = 96;
 const MAX_AUTH_ATTEMPTS: u32 = 3;
@@ -459,7 +486,7 @@ struct Actor {
 
     pipeline: Option<VideoPipeline>,
     video_cmd: Option<std::sync::mpsc::Sender<VideoCommand>>,
-    clipboard: Option<ClipboardSync>,
+    clipboard: Option<Clipboard>,
     window: Option<ui::Window>,
     upload: Option<Upload>,
     ended: bool,
@@ -814,9 +841,14 @@ impl Actor {
             self.end("Video-Fehler").await;
             return;
         }
-        if self.access.config().allow_clipboard {
+        if self.access.config().allow_clipboard && crate::remote::host().is_some() {
+            if let Some(tx) = &self.video_cmd {
+                let _ = tx.send(VideoCommand::Clipboard(ClipboardCommand::Start));
+                self.clipboard = Some(Clipboard::Remote(tx.clone()));
+            }
+        } else if self.access.config().allow_clipboard {
             let (tx, mut rx) = mpsc::unbounded_channel();
-            self.clipboard = Some(ClipboardSync::start(tx));
+            self.clipboard = Some(Clipboard::Local(ClipboardSync::start(tx)));
             let events = self.events.clone();
             tokio::spawn(async move {
                 while let Some(t) = rx.recv().await {
@@ -915,6 +947,13 @@ impl Actor {
                 self.ctrl(&msg).await;
             }
             VideoEvent::MonitorChanged(index) => self.ctrl(&AgentControl::MonitorChanged { index }).await,
+            // Viewer zeigen `Error` als Hinweis an, ohne die Sitzung zu beenden.
+            VideoEvent::Notice(message) => self.ctrl(&AgentControl::Error { message }).await,
+            VideoEvent::Clipboard(text) => {
+                if cfg.allow_clipboard {
+                    self.ctrl(&AgentControl::Clipboard { text }).await;
+                }
+            }
             VideoEvent::Failed(message) => {
                 self.ctrl(&AgentControl::Error { message: format!("Bildübertragung: {message}") }).await;
                 self.end("Bildübertragung fehlgeschlagen").await;
@@ -935,7 +974,7 @@ impl Actor {
                 if let Some(old) = self.upload.take() {
                     old.abort().await;
                 }
-                match Upload::begin(&self.access.config().upload_dir(), id, &name, size).await {
+                match Upload::begin(self.access.config().upload_dir.clone(), id, &name, size).await {
                     Ok(up) => {
                         info!("Upload: {} ({size} Bytes)", up.path.display());
                         self.upload = Some(up);

@@ -207,22 +207,56 @@ den Eintrag in den Autostart aufnehmen (KDE: Systemeinstellungen → Autostart).
 ### Windows
 
 `remvia-windows-x64-setup.exe` ausführen (ab Windows 10 1809). Der Installer
-braucht keine Administratorrechte und installiert nach
-`%LOCALAPPDATA%\Programs\Remvia` (wahlweise für alle Benutzer). Er legt einen
-Startmenü-Eintrag an und auf Wunsch einen Autostart bei der Anmeldung. Updates
-lassen sich einfach darüber installieren; laufende Instanzen beendet der
-Installer vorher. Der Installer ist nicht signiert, daher warnt SmartScreen
-beim ersten Start: „Weitere Informationen“ → „Trotzdem ausführen“.
+fragt, ob Remvia nur für den eigenen Benutzer oder für alle Benutzer
+installiert werden soll. Updates lassen sich einfach darüber installieren;
+laufende Instanzen beendet der Installer vorher. Der Installer ist nicht
+signiert, daher warnt SmartScreen beim ersten Start: „Weitere Informationen“ →
+„Trotzdem ausführen“.
+
+**Für alle Benutzer (Administratorrechte, empfohlen für unbeaufsichtigten
+Zugriff):** Remvia läuft als Windows-Dienst „Remvia“ und ist auch nach einem
+Neustart ohne Anmeldung erreichbar. Sperr- und Anmeldebildschirm,
+UAC-Abfragen und Strg+Alt+Entf lassen sich fernbedienen, und die Verbindung
+bleibt beim An- und Abmelden oder beim Benutzerwechsel bestehen.
+
+- Der Dienst übernimmt bei der Installation die Konfiguration des
+  installierenden Benutzers (Geräte-ID, Kennwort, Server). Sie liegt danach
+  unter `%ProgramData%\Remvia\agent.json`, die Logs unter `logs\`; nur SYSTEM
+  und Administratoren haben Zugriff.
+  Die Deinstallation entfernt den Dienst und diesen Ordner.
+- Fenster, Infobereich und Einmal-Kennwort erscheinen für den an der Konsole
+  angemeldeten Benutzer. Einstellungen dürfen dort nur Administratoren ändern.
+- Ist niemand angemeldet, gibt es weder Bestätigung am Gerät noch
+  Einmal-Kennwort; dann ist der Zugang nur mit dem dauerhaften Kennwort
+  möglich. Auch die Dateiübertragung braucht einen angemeldeten Benutzer:
+  Dateien werden mit dessen Rechten gelesen und geschrieben, Uploads landen in
+  seinem `Downloads\Remvia`.
+- Updates aus dem Hauptfenster installieren für alle Benutzer und fragen daher
+  nach Administratorrechten; der Installer startet den Dienst danach neu.
+- Der Dienst sieht nur die Konsole, nicht die Bildschirme von RDP-Sitzungen.
+- Verwaltung von Hand (als Administrator): `remvia-agent.exe service install`
+  bzw. `service uninstall`. Die übrigen Unterbefehle (`set-password`,
+  `configure`, `status`) wirken bei laufendem Dienst auf dessen Konfiguration;
+  danach den Dienst neu starten (`net stop Remvia` und `net start Remvia`).
+
+**Nur für den eigenen Benutzer (ohne Administratorrechte):** Installation nach
+`%LOCALAPPDATA%\Programs\Remvia`, Startmenü-Eintrag und auf Wunsch Autostart
+bei der Anmeldung.
 
 Ohne Installation: ZIP entpacken und `remvia-agent.exe` starten;
 `remvia-ui.exe` muss daneben liegen. Aus einer Konsole gestartet, erscheinen
 Log und Unterbefehle (`remvia-agent.exe status`) dort.
 
-- Aufnahme per Windows Graphics Capture, Eingaben per `SendInput`.
-- Einschränkungen eines normalen Benutzerprozesses: Fenster mit
-  Administratorrechten (UAC-Dialog, Task-Manager als Admin) lassen sich nicht
-  bedienen, Strg+Alt+Entf löst keinen Sicherheitsdialog aus. Dafür ist ein
-  Windows-Dienst nötig (Roadmap).
+- Als Benutzerprozess: Aufnahme per Windows Graphics Capture, Eingaben per
+  `SendInput`. Fenster mit Administratorrechten (UAC-Dialog, Task-Manager als
+  Admin) lassen sich nicht bedienen, Strg+Alt+Entf löst keinen
+  Sicherheitsdialog aus, und Sperr- bzw. Anmeldebildschirm lassen sich nicht
+  bedienen. Der Viewer bekommt dann einen Hinweis; nach der Anmeldung am Gerät
+  startet die Aufnahme neu. Das alles kann nur der Dienst (Installation für
+  alle Benutzer).
+- Als Dienst: Aufnahme per DXGI Desktop Duplication (Ersatz: GDI) im Helfer,
+  der als SYSTEM in der Konsolen-Sitzung läuft und dem jeweils aktiven Desktop
+  folgt.
 
 Selbst bauen: libvpx über vcpkg (`vcpkg install libvpx:x64-windows-static-md`),
 dann `VPX_LIB_DIR` (Ordner mit `libvpx.lib`), `VPX_INCLUDE_DIR`, `VPX_VERSION`

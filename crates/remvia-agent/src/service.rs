@@ -74,6 +74,13 @@ pub async fn run_service(cfg: config::AgentConfig, opts: Options) -> Result<()> 
     // Nachrichten an den Server, die nicht zu einer Sitzung gehören (z. B. Zuordnung zum Konto).
     let (outbox_tx, mut outbox_rx) = mpsc::unbounded_channel::<AgentToServer>();
     if show_window {
+        #[cfg(windows)]
+        if let Some(console) = crate::winsvc::console() {
+            spawn_desktop_per_user(console, access.clone(), online_rx, owner_rx, outbox_tx, opts.raise.clone());
+        } else {
+            spawn_desktop(access.clone(), online_rx, owner_rx, outbox_tx, opts.raise.clone(), opts.force_show);
+        }
+        #[cfg(not(windows))]
         spawn_desktop(access.clone(), online_rx, owner_rx, outbox_tx, opts.raise.clone(), opts.force_show);
     }
     lan::spawn(access.clone(), device.clone(), video);
@@ -218,13 +225,72 @@ fn ui_config(access: &Access, owner: Option<String>) -> remvia_proto::UiConfig {
         confirm: c.allow_confirm,
         clipboard: c.allow_clipboard,
         files: c.allow_files,
-        upload_dir: c.upload_dir().display().to_string(),
+        upload_dir: match &c.upload_dir {
+            None if service_mode() => r"Downloads\Remvia des angemeldeten Benutzers".to_string(),
+            _ => c.upload_dir().display().to_string(),
+        },
         lan: c.lan_enabled,
         owner,
         close_to_tray: c.close_to_tray,
         start_minimized: c.start_minimized,
         auto_update: c.auto_update,
     }
+}
+
+/// Windows-Dienst: Fenster laufen als angemeldeter Benutzer, Beenden und
+/// Neustart übernimmt Windows bzw. der Installer.
+fn service_mode() -> bool {
+    #[cfg(windows)]
+    {
+        crate::winsvc::console().is_some()
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// Windows-Dienst: Infobereich und Hauptfenster für den jeweils an der
+/// Konsole angemeldeten Benutzer; bei Ab- oder Ummeldung neu aufbauen.
+#[cfg(windows)]
+fn spawn_desktop_per_user(
+    mut console: watch::Receiver<remvia_win::console::Console>,
+    access: Arc<Access>,
+    online: watch::Receiver<bool>,
+    owner: watch::Receiver<Option<String>>,
+    outbox: mpsc::UnboundedSender<AgentToServer>,
+    raise: Option<Arc<Notify>>,
+) {
+    tokio::spawn(async move {
+        let mut current: Option<((u32, String), tokio::task::JoinHandle<()>)> = None;
+        loop {
+            let c = console.borrow_and_update().clone();
+            let key = c.session.zip(c.user);
+            if current.as_ref().map(|(k, _)| k) != key.as_ref() {
+                if let Some((_, task)) = current.take() {
+                    task.abort();
+                }
+                if let Some((session, user)) = key {
+                    // Nach der Anmeldung braucht der Desktop (Taskleiste) einen Moment.
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    if console.borrow().session == Some(session) && console.borrow().user.as_ref() == Some(&user) {
+                        info!("Fenster für {user} (Sitzung {session})");
+                        let task = spawn_desktop(
+                            access.clone(),
+                            online.clone(),
+                            owner.clone(),
+                            outbox.clone(),
+                            raise.clone(),
+                            false,
+                        );
+                        current = task.map(|t| ((session, user), t));
+                    }
+                    continue;
+                }
+            }
+            if console.changed().await.is_err() {
+                return;
+            }
+        }
+    });
 }
 
 /// Umgebungsvariable für den Neustart nach einem Update: Der neue Agent
@@ -252,7 +318,7 @@ fn spawn_desktop(
     outbox: mpsc::UnboundedSender<AgentToServer>,
     raise: Option<Arc<Notify>>,
     force_show: bool,
-) {
+) -> Option<tokio::task::JoinHandle<()>> {
     let (home_tx, mut home_rx) = mpsc::unbounded_channel();
     let (tray_tx, mut tray_rx) = mpsc::unbounded_channel();
     let (upd_tx, mut upd_rx) = mpsc::unbounded_channel::<UpdateCheck>();
@@ -281,7 +347,7 @@ fn spawn_desktop(
         open_home(&device_id, &home_tx)
     };
     if home.is_none() && tray.is_none() {
-        return;
+        return None;
     }
 
     #[cfg(not(target_os = "android"))]
@@ -305,7 +371,7 @@ fn spawn_desktop(
 
     let mut otp = access.subscribe_otp();
     let mut cfg = access.subscribe_config();
-    tokio::spawn(async move {
+    Some(tokio::spawn(async move {
         let mut update: Option<remvia_proto::UpdateInfo> = None;
         if let Some(w) = home.as_mut() {
             init_home(w, &access, &otp, &owner, &online, update.as_ref()).await;
@@ -375,6 +441,12 @@ fn spawn_desktop(
                     Some(ui::UiEvent::Show) => {
                         show_home(&mut home, &device_id, &home_tx, &access, &otp, &owner, &online, update.as_ref()).await;
                     }
+                    Some(ui::UiEvent::Quit) if service_mode() => {
+                        info!("Remvia läuft als Dienst und lässt sich nicht beenden");
+                        if let Some(w) = home.take() {
+                            w.close().await;
+                        }
+                    }
                     Some(ui::UiEvent::Quit) => quit(),
                     Some(ui::UiEvent::Closed) | None => {
                         warn!("Symbol im Infobereich beendet");
@@ -406,7 +478,14 @@ fn spawn_desktop(
                             });
                         }
                     }
+                    // Dienst: Der Installer stoppt und startet ihn selbst.
+                    Some(ui::UiEvent::Restart) if service_mode() => {}
                     Some(ui::UiEvent::Restart) => restart(),
+                    Some(ui::UiEvent::Quit) if service_mode() => {
+                        if let Some(w) = home.take() {
+                            w.close().await;
+                        }
+                    }
                     Some(ui::UiEvent::Quit) => quit(),
                     Some(ui::UiEvent::Closed) | None => {
                         if cfg!(target_os = "android") {
@@ -418,7 +497,7 @@ fn spawn_desktop(
                         if let Some(w) = home.take() {
                             w.close().await;
                         }
-                        if access.config().close_to_tray {
+                        if access.config().close_to_tray || service_mode() {
                             info!("Hauptfenster geschlossen – Remvia läuft im Hintergrund weiter");
                         } else {
                             info!("Hauptfenster geschlossen – Agent wird beendet");
@@ -429,7 +508,7 @@ fn spawn_desktop(
                 },
             }
         }
-    });
+    }))
 }
 
 fn open_home(device_id: &str, events: &mpsc::UnboundedSender<ui::UiEvent>) -> Option<ui::Window> {
@@ -526,6 +605,10 @@ async fn handle_ui_request(
     req: remvia_proto::UiLine,
 ) -> Result<Option<String>> {
     use remvia_proto::UiLine;
+    #[cfg(windows)]
+    if service_mode() && !matches!(req, UiLine::GetConfig) && !crate::winsvc::console_user_is_admin() {
+        bail!("Nur Administratoren können die Einstellungen des Remvia-Dienstes ändern");
+    }
     Ok(Some(match req {
         UiLine::GetConfig => return Ok(None),
         UiLine::SetOptions { confirm, clipboard, files, upload_dir, lan, close_to_tray, start_minimized, auto_update } => {

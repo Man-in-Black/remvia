@@ -6,15 +6,24 @@
 //! - Eingaben in Fenster mit höheren Rechten (z. B. UAC-Dialog, Task-Manager
 //!   als Admin) blockiert Windows bei einem normalen Benutzerprozess.
 //!   Strg+Alt+Entf (SAS) lässt sich per `SendInput` nicht auslösen.
+//! - Sperrbildschirm, Anmeldung und UAC-Abfrage laufen auf dem gesicherten
+//!   Desktop („Winlogon“). Den erreicht nur ein Prozess als SYSTEM; solange
+//!   er aktiv ist, verpuffen Eingaben ([`secure_desktop_active`]).
 
 use std::collections::HashSet;
 
 use remvia_proto::MouseButton;
 use tracing::debug;
 use windows::Win32::{
-    Foundation::{BOOL, LPARAM, RECT, TRUE},
+    Foundation::{BOOL, HANDLE, LPARAM, RECT, TRUE},
     Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW},
-    System::Console::{AttachConsole, ATTACH_PARENT_PROCESS},
+    System::{
+        Console::{AttachConsole, ATTACH_PARENT_PROCESS},
+        StationsAndDesktops::{
+            CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS,
+            UOI_NAME,
+        },
+    },
     UI::{
         HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
         Input::KeyboardAndMouse::{
@@ -70,6 +79,33 @@ pub fn allow_foreground() {
 /// Unter Windows ist keine besondere Freigabe für Eingaben nötig.
 pub fn control_permission(_prompt: bool) -> bool {
     true
+}
+
+/// `true`, solange nicht der normale Desktop des Benutzers die Eingaben
+/// bekommt, sondern der gesicherte (Sperrbildschirm, Anmeldung, UAC).
+/// Ein Benutzerprozess darf den gesicherten Desktop nicht öffnen; das
+/// Scheitern von `OpenInputDesktop` ist daher selbst das Zeichen.
+pub fn secure_desktop_active() -> bool {
+    unsafe {
+        let Ok(desk) = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) else {
+            return true;
+        };
+        let mut name = [0u16; 64];
+        let ok = GetUserObjectInformationW(
+            HANDLE(desk.0),
+            UOI_NAME,
+            Some(name.as_mut_ptr().cast()),
+            std::mem::size_of_val(&name) as u32,
+            None,
+        )
+        .is_ok();
+        let _ = CloseDesktop(desk);
+        if !ok {
+            return false; // Name unbekannt: lieber als normal behandeln
+        }
+        let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+        !String::from_utf16_lossy(&name[..len]).eq_ignore_ascii_case("Default")
+    }
 }
 
 unsafe extern "system" fn collect(hmon: HMONITOR, _hdc: HDC, _rect: *mut RECT, data: LPARAM) -> BOOL {

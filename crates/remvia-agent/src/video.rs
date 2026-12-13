@@ -15,21 +15,23 @@ use std::{
 
 use anyhow::Result;
 use bytes::Bytes;
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
 use crate::{
+    capture::CaptureEvent,
     convert::to_i420,
     encoder::Vp8Encoder,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SourceKind {
     Screen,
     TestPattern,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct VideoSettings {
     pub source: SourceKind,
     pub fps: u32,
@@ -42,17 +44,35 @@ pub struct VideoSettings {
 }
 
 /// Befehle an die laufende Pipeline.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum VideoCommand {
     SelectMonitor(u32),
     /// Bildrate und Bitrate ändern (Werte bereits begrenzt).
     SetQuality { fps: u32, bitrate_kbps: u32 },
+    /// Zwischenablage im Helfer (Dienstmodus); die lokale Pipeline ignoriert
+    /// das, dort synchronisiert die Sitzung selbst.
+    Clipboard(ClipboardCommand),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ClipboardCommand {
+    /// Synchronisation bereitstellen (noch ausgeschaltet).
+    Start,
+    Enable(bool),
+    /// Text vom Viewer setzen.
+    Set(String),
 }
 
 /// Meldungen der Pipeline.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum VideoEvent {
     /// Aufnahme läuft; verfügbare Bildschirme und der aktuelle.
     Ready { monitors: Vec<remvia_proto::MonitorInfo>, current: u32 },
     MonitorChanged(u32),
+    /// Hinweis an den Viewer, die Sitzung läuft weiter.
+    Notice(String),
+    /// Zwischenablage am Gerät geändert (nur vom Helfer).
+    Clipboard(String),
     /// Aufnahme fehlgeschlagen oder beendet.
     Failed(String),
 }
@@ -74,12 +94,30 @@ pub struct EncodedFrame {
 
 /// Läuft, bis sie gedroppt wird oder der Empfänger verschwindet.
 pub struct VideoPipeline {
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    inner: Inner,
+}
+
+enum Inner {
+    Local { stop: Arc<AtomicBool>, thread: Option<JoinHandle<()>> },
+    /// Dienstmodus: Aufnahme im Helfer in der Konsolen-Sitzung. Wird nur
+    /// gehalten; Verwerfen beendet den Helfer.
+    #[allow(dead_code)]
+    Remote(crate::remote::RemotePipeline),
 }
 
 impl VideoPipeline {
+    /// Im Dienstmodus läuft die Bildschirmaufnahme im Helfer, sonst hier.
     pub fn start(settings: VideoSettings, ch: Channels) -> Self {
+        if settings.source == SourceKind::Screen {
+            if let Some(host) = crate::remote::host() {
+                return Self { inner: Inner::Remote(crate::remote::RemotePipeline::start(settings, ch, host)) };
+            }
+        }
+        Self::start_local(settings, ch)
+    }
+
+    /// Aufnahme in diesem Prozess.
+    pub fn start_local(settings: VideoSettings, ch: Channels) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
         let thread = std::thread::Builder::new()
@@ -110,19 +148,18 @@ impl VideoPipeline {
                 }
             })
             .expect("Video-Thread starten");
-        Self {
-            stop,
-            thread: Some(thread),
-        }
+        Self { inner: Inner::Local { stop, thread: Some(thread) } }
     }
 }
 
 impl Drop for VideoPipeline {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        // Nicht joinen: Die Bildschirmaufnahme kann bis zum nächsten Bild
-        // blockieren; der Thread beendet sich danach selbst.
-        self.thread.take();
+        if let Inner::Local { stop, thread } = &mut self.inner {
+            stop.store(true, Ordering::Relaxed);
+            // Nicht joinen: Die Bildschirmaufnahme kann bis zum nächsten Bild
+            // blockieren; der Thread beendet sich danach selbst.
+            thread.take();
+        }
     }
 }
 
@@ -280,11 +317,27 @@ fn run_screen(settings: VideoSettings, ch: Channels, stop: &AtomicBool) -> Resul
                     sink.set_quality(fps, bitrate_kbps);
                     min_interval = Duration::from_secs(1) / fps.max(1);
                 }
+                VideoCommand::Clipboard(_) => {}
             }
         }
         // Bei unverändertem Bildschirm kommen keine Bilder. Dann jede Sekunde
         // das letzte Bild erneut senden, damit der Stream nicht einschläft.
-        let frame = match capture.next_frame(Duration::from_secs(1))? {
+        let frame = capture.next_frame(Duration::from_secs(1))?;
+        while let Some(ev) = capture.poll_event() {
+            match ev {
+                CaptureEvent::Notice(text) => {
+                    let _ = ch.events.send(VideoEvent::Notice(text));
+                }
+                CaptureEvent::MonitorsChanged => {
+                    dims = None;
+                    let _ = ch.events.send(VideoEvent::Ready {
+                        monitors: capture.monitors(),
+                        current: capture.current_monitor(),
+                    });
+                }
+            }
+        }
+        let frame = match frame {
             Some(f) => f,
             None => {
                 if let Some((w, h)) = dims {

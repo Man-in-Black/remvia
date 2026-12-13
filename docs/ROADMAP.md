@@ -38,7 +38,7 @@
 ### Plattformen
 - [ ] Linux unter GNOME und X11 testen
 - [ ] Windows und macOS auf echter Hardware testen
-- [ ] Windows: Dienst für unbeaufsichtigten Zugriff, UAC-Dialoge, Strg+Alt+Entf (SendSAS)
+- [x] Windows: Dienst für unbeaufsichtigten Zugriff, UAC-Dialoge, Strg+Alt+Entf (SendSAS) – auf echter Hardware zu testen
 - [ ] macOS: Signatur mit Developer-ID und Notarisierung
 - [ ] Android: auf echten Geräten testen, Dateiübertragung im Viewer, Ziehen mit fortlaufenden Gesten
 - [ ] Agent: systemd-Unit, Installer (MSI, PKG, DEB/RPM), Code-Signing, Auto-Update
