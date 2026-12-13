@@ -139,11 +139,18 @@ pub(crate) async fn confirm(viewer: &str, code: &str, timeout: Duration) -> bool
     let (tx, rx) = oneshot::channel();
     BRIDGE.confirms.lock().unwrap().insert(id, tx);
     emit(json!({ "t": "confirm", "id": id, "viewer": viewer, "code": code, "timeout": timeout.as_secs() }));
-    let ok = matches!(tokio::time::timeout(timeout, rx).await, Ok(Ok(true)));
-    if BRIDGE.confirms.lock().unwrap().remove(&id).is_some() {
-        emit(json!({ "t": "close", "id": id }));
+    // Schließt die Anfrage in der App auch dann, wenn der Agent nicht mehr
+    // auf die Antwort wartet (Future abgebrochen, z. B. Anmeldung per Kennwort).
+    struct Close(u64);
+    impl Drop for Close {
+        fn drop(&mut self) {
+            if BRIDGE.confirms.lock().unwrap().remove(&self.0).is_some() {
+                emit(json!({ "t": "close", "id": self.0 }));
+            }
+        }
     }
-    ok
+    let _close = Close(id);
+    matches!(tokio::time::timeout(timeout, rx).await, Ok(Ok(true)))
 }
 
 // ------------------------------------------------------------------ Aufnahme

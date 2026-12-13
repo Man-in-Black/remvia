@@ -333,6 +333,11 @@ pub enum AgentControl {
         password: bool,
         /// Bestätigung am Gerät möglich.
         confirm: bool,
+        /// Ein dauerhaftes Kennwort ist gesetzt (unbeaufsichtigter Zugriff):
+        /// Viewer fragt zuerst nach dem Kennwort und fordert die Bestätigung
+        /// am Gerät nur auf Wunsch an. Fehlt bei älteren Agents.
+        #[serde(default)]
+        unattended: bool,
     },
     AuthResult { ok: bool, message: Option<String> },
     /// Nach erfolgreicher Anmeldung und sobald die Aufnahme läuft.
@@ -538,6 +543,15 @@ pub struct UpdateAsset {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn challenge_from_old_agent_is_attended() {
+        let json = r#"{"type":"auth_challenge","nonce":"aa","salt":null,"iterations":1,"password":true,"confirm":true}"#;
+        match serde_json::from_str::<AgentControl>(json).unwrap() {
+            AgentControl::AuthChallenge { unattended, .. } => assert!(!unattended),
+            other => panic!("{other:?}"),
+        }
+    }
 
     #[test]
     fn unknown_os_is_other() {

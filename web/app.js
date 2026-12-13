@@ -696,8 +696,16 @@ async function beginAuth() {
     const pw = current.password;
     current.password = "";
     await sendPassword(pw);
-  } else if (c.confirm) {
+  } else if (c.confirm && !(c.password && c.unattended)) {
     requestConfirm();
+  } else if (c.confirm) {
+    // Dauerhaftes Kennwort gesetzt: den Benutzer am Gerät nicht ungefragt stören.
+    showAuth({
+      title: "Kennwort eingeben",
+      text: "Geben Sie das Kennwort des Geräts ein oder fragen Sie eine Bestätigung am Gerät an.",
+      password: true,
+      confirm: true,
+    });
   } else {
     showAuth({
       title: "Kennwort erforderlich",

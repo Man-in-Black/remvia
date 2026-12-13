@@ -452,7 +452,8 @@ struct Actor {
     viewer_fp: Option<String>,
     nonce: String,
     attempts: u32,
-    confirming: bool,
+    /// Offener Bestätigungsdialog am Gerät.
+    confirm_task: Option<tokio::task::JoinHandle<()>>,
     method: Option<Method>,
     viewer_name: String,
 
@@ -492,7 +493,7 @@ impl Actor {
             viewer_fp,
             nonce: hex::encode(random_bytes::<16>()),
             attempts: 0,
-            confirming: false,
+            confirm_task: None,
             method: None,
             viewer_name: "Techniker".into(),
             pipeline: None,
@@ -551,6 +552,7 @@ impl Actor {
     }
 
     async fn cleanup(&mut self) {
+        self.cancel_confirm();
         self.pipeline = None;
         self.clipboard = None;
         if let Some(up) = self.upload.take() {
@@ -606,6 +608,7 @@ impl Actor {
             iterations: self.access.iterations(),
             password,
             confirm,
+            unattended: self.access.has_password(),
         })
         .await;
     }
@@ -737,21 +740,28 @@ impl Actor {
             .await;
             return Ok(());
         }
-        if self.confirming {
+        if self.confirm_task.is_some() {
             return Ok(());
         }
-        self.confirming = true;
         self.set_viewer_name(&viewer_name);
         let code = security_code(&self.agent_fp, self.viewer_fp()?);
         info!("Sitzung {}: frage Benutzer am Gerät (Code {code})", short(&self.id));
 
         let events = self.events.clone();
         let viewer = self.viewer_name.clone();
-        tokio::spawn(async move {
+        self.confirm_task = Some(tokio::spawn(async move {
             let res = ui::confirm(&viewer, &code, CONFIRM_TIMEOUT).await;
             let _ = events.send(Ev::Confirmed(res));
-        });
+        }));
         Ok(())
+    }
+
+    /// Schließt einen offenen Bestätigungsdialog (der Dialog-Prozess wird
+    /// mit dem Abbruch beendet, unter Android schließt die App ihn).
+    fn cancel_confirm(&mut self) {
+        if let Some(task) = self.confirm_task.take() {
+            task.abort();
+        }
     }
 
     fn set_viewer_name(&mut self, name: &str) {
@@ -762,7 +772,12 @@ impl Actor {
     }
 
     async fn on_confirmed(&mut self, res: Result<bool>) {
-        self.confirming = false;
+        self.confirm_task = None;
+        // Inzwischen per Kennwort angemeldet: die Antwort (auch „Ablehnen“
+        // oder ein geschlossener Dialog) spielt keine Rolle mehr.
+        if self.is_authorized() {
+            return;
+        }
         match res {
             Ok(true) => self.authorize(Method::Confirmed).await,
             Ok(false) => {
@@ -788,6 +803,9 @@ impl Actor {
         info!("Sitzung {}: angemeldet per {}", short(&self.id), method.label());
         self.method = Some(method);
         self.authorized.store(true, Ordering::Relaxed);
+        // Hat der Viewer zusätzlich eine Bestätigung angefragt, den Dialog
+        // am Gerät wieder schließen.
+        self.cancel_confirm();
         self.ctrl(&AgentControl::AuthResult { ok: true, message: None }).await;
 
         if let Err(e) = self.start_streaming().await {

@@ -138,6 +138,11 @@ impl Access {
         self.config.borrow().password.is_some() || self.otp.lock().unwrap().is_some()
     }
 
+    /// Dauerhaftes Kennwort gesetzt (unbeaufsichtigter Zugriff).
+    pub fn has_password(&self) -> bool {
+        self.config.borrow().password.is_some()
+    }
+
     pub fn confirm_possible(&self) -> bool {
         self.config.borrow().allow_confirm
     }

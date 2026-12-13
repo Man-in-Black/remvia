@@ -139,11 +139,8 @@ impl eframe::App for SessionApp {
                 egui::UserAttentionType::Informational,
             ));
         }
-        // Fenster schließen = Sitzung beenden
-        if ctx.input(|i| i.viewport().close_requested()) && !self.ended {
-            self.ended = true;
-            emit(&Line::End);
-        }
+        // Fenster schließen beendet die Sitzung nicht (dafür gibt es
+        // „Beenden“); bei der nächsten Chat-Nachricht öffnet der Agent es neu.
 
         let p = theme::pal(ui);
         egui::Panel::top("kopf").frame(theme::bar_frame(ui, p.surface)).show(ui, |ui| {

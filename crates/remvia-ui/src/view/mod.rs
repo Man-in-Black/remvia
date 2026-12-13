@@ -79,6 +79,7 @@ struct Challenge {
     iterations: u32,
     password: bool,
     confirm: bool,
+    unattended: bool,
 }
 
 struct Download {
@@ -391,8 +392,8 @@ impl Viewer {
 
     fn on_control(&mut self, msg: AgentControl, ctx: &egui::Context) {
         match msg {
-            AgentControl::AuthChallenge { nonce, salt, iterations, password, confirm } => {
-                self.challenge = Some(Challenge { nonce, salt, iterations, password, confirm });
+            AgentControl::AuthChallenge { nonce, salt, iterations, password, confirm, unattended } => {
+                self.challenge = Some(Challenge { nonce, salt, iterations, password, confirm, unattended });
                 self.begin_auth();
             }
             AgentControl::AuthResult { ok: true, .. } => {
@@ -469,7 +470,9 @@ impl Viewer {
                 return self.start_password(pw);
             }
         }
-        if c.confirm {
+        // Mit dauerhaftem Kennwort nicht ungefragt den Benutzer am Gerät
+        // stören: erst Kennwort, Bestätigung nur über den Knopf.
+        if c.confirm && !(c.password && c.unattended) {
             self.ctrl(&ViewerControl::AuthConfirm { viewer_name: self.viewer_name() });
             self.auth = Auth::Confirming;
         } else {

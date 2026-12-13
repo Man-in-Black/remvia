@@ -106,6 +106,7 @@ struct Challenge {
     iterations: u32,
     password: bool,
     confirm: bool,
+    unattended: bool,
 }
 
 #[derive(Default)]
@@ -188,7 +189,8 @@ impl Shared {
             }
         }
         let Some(c) = &st.challenge else { return };
-        let (confirm, name) = (c.confirm, st.viewer_name.clone());
+        // Mit dauerhaftem Kennwort erst nach dem Kennwort fragen.
+        let (confirm, name) = (c.confirm && !(c.password && c.unattended), st.viewer_name.clone());
         drop(st);
         if confirm {
             self.ctrl(&ViewerControl::AuthConfirm { viewer_name: name });
@@ -200,8 +202,8 @@ impl Shared {
 
     fn on_control(self: &Arc<Self>, msg: AgentControl) {
         match msg {
-            AgentControl::AuthChallenge { nonce, salt, iterations, password, confirm } => {
-                self.state.lock().unwrap().challenge = Some(Challenge { nonce, salt, iterations, password, confirm });
+            AgentControl::AuthChallenge { nonce, salt, iterations, password, confirm, unattended } => {
+                self.state.lock().unwrap().challenge = Some(Challenge { nonce, salt, iterations, password, confirm, unattended });
                 self.begin_auth();
             }
             AgentControl::AuthResult { ok: true, .. } => {
