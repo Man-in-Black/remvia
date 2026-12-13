@@ -66,6 +66,7 @@ GitHub Actions baut bei jedem Push (Workflow „Clients“):
 |---|---|
 | `remvia-windows-x64` | Installer `remvia-windows-x64-setup.exe` und ZIP zum Entpacken |
 | `remvia-macos-arm64`, `remvia-macos-x86_64` | `Remvia.app` als DMG (ad-hoc signiert) |
+| `remvia-linux-x86_64` | Debian-Paket `remvia_<version>_amd64.deb` und `remvia-linux-x86_64.tar.gz` |
 | `remvia-android` | `remvia-android.apk` (arm64 und x86_64) |
 
 Download z. B. mit `gh run download -n remvia-windows-x64`. Bei Tags `v*` landen die Pakete zusätzlich im GitHub-Release.
@@ -170,6 +171,23 @@ Unter Linux fragt der Desktop beim ersten Mal nach Bildschirmfreigabe und
 Fernsteuerung. Die Freigabe wird gespeichert
 (`~/.config/remvia/remotedesktop-restore-token`). Für „Alle Monitore“ im
 Freigabedialog alle Bildschirme auswählen.
+
+### Linux
+
+Debian/Ubuntu (ab Ubuntu 22.04 bzw. Debian 12):
+
+```bash
+sudo apt install ./remvia_<version>_amd64.deb
+```
+
+Andere Distributionen: `remvia-linux-x86_64.tar.gz` entpacken und
+`remvia/install.sh` ausführen (installiert ohne Root nach `~/.local`, mit
+`--autostart` zusätzlich in den Autostart). Gebraucht werden glibc ab 2.35,
+PipeWire und xdg-desktop-portal mit dem Backend des Desktops (z. B.
+`xdg-desktop-portal-kde` oder `-gnome`). libvpx ist eingebaut.
+
+Danach „Remvia“ im Anwendungsmenü starten. Für den Start bei der Anmeldung
+den Eintrag in den Autostart aufnehmen (KDE: Systemeinstellungen → Autostart).
 
 ### Windows
 

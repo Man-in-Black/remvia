@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Baut libvpx (nur VP8, statisch) für Android oder macOS.
+# Baut libvpx (nur VP8, statisch) für Android, Linux oder macOS.
 #
 #   scripts/build-libvpx.sh <ziel> <libvpx-quellen> <prefix>
 #
 # Ziele: android-arm64, android-x86_64 (braucht ANDROID_NDK_HOME),
+#        linux-x86_64 (braucht nasm),
 #        macos-arm64, macos-x86_64 (auf einem Mac).
 # Ergebnis: <prefix>/lib/libvpx.a und <prefix>/include/vpx/.
 set -euo pipefail
@@ -33,6 +34,7 @@ case $target in
     export CC="$tc/${triple}${api}-clang" CXX="$tc/${triple}${api}-clang++"
     export AS="$CC" LD="$CC" AR="$tc/llvm-ar" NM="$tc/llvm-nm" STRIP="$tc/llvm-strip" RANLIB="$tc/llvm-ranlib"
     ;;
+  linux-x86_64) vpx_target=x86_64-linux-gcc ;;
   macos-arm64) vpx_target=arm64-darwin20-gcc ;;
   macos-x86_64) vpx_target=x86_64-darwin20-gcc ;;
   *) echo "Unbekanntes Ziel $target" >&2; exit 1 ;;
