@@ -14,6 +14,7 @@ version=${3:-0.1.0}
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin/remvia-agent" "$bin/remvia-ui" "$app/Contents/MacOS/"
+cp "$(dirname "$0")/../packaging/macos/remvia.icns" "$app/Contents/Resources/remvia.icns"
 
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -25,6 +26,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>CFBundleIdentifier</key><string>org.remvia.agent</string>
     <key>CFBundleExecutable</key><string>remvia-agent</string>
     <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleIconFile</key><string>remvia</string>
     <key>CFBundleShortVersionString</key><string>${version}</string>
     <key>CFBundleVersion</key><string>${version}</string>
     <!-- ScreenCaptureKit gibt es ab macOS 12.3. -->

@@ -53,16 +53,27 @@ jobs:
         run: cargo build --release --locked -p remvia-agent -p remvia-ui
       - name: Tests (Eingabe, Protokoll)
         run: cargo test --locked -p remvia-input -p remvia-proto
-      - name: Paket
+      - name: Paket (ZIP)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist\Remvia | Out-Null
           Copy-Item target\release\remvia-agent.exe, target\release\remvia-ui.exe dist\Remvia\
           Compress-Archive -Path dist\Remvia -DestinationPath remvia-windows-x64.zip
+      - name: Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $version = if ($env:GITHUB_REF -like "refs/tags/v*") { $env:GITHUB_REF_NAME.Substring(1) }
+                     else { (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value }
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          & $iscc /Q "/DVersion=$version" "/DBinDir=$PWD\target\release" "/O$PWD" packaging\windows\remvia.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC fehlgeschlagen ($LASTEXITCODE)" }
       - uses: actions/upload-artifact@v4
         with:
           name: remvia-windows-x64
-          path: remvia-windows-x64.zip
+          path: |
+            remvia-windows-x64-setup.exe
+            remvia-windows-x64.zip
           retention-days: 30
 
   macos:
@@ -102,18 +113,18 @@ jobs:
         run: |
           export VPX_LIB_DIR="$RUNNER_TEMP/vpx/lib" VPX_INCLUDE_DIR="$RUNNER_TEMP/vpx/include" VPX_VERSION="$LIBVPX_VERSION" VPX_STATIC=1
           cargo build --release --locked --target ${{ matrix.target }} -p remvia-agent -p remvia-ui
-      - name: App-Bundle
+      - name: App-Bundle und DMG
         run: |
           version="${GITHUB_REF_NAME#v}"
-          [[ "$GITHUB_REF" == refs/tags/v* ]] || version="0.1.0"
+          [[ "$GITHUB_REF" == refs/tags/v* ]] || version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           scripts/macos-bundle.sh target/${{ matrix.target }}/release dist/Remvia.app "$version"
           # Keine Abhängigkeit zu Homebrew-Bibliotheken.
           ! otool -L dist/Remvia.app/Contents/MacOS/remvia-agent | grep -E "/opt/homebrew|/usr/local"
-          ditto -c -k --keepParent dist/Remvia.app remvia-macos-${{ matrix.arch }}.zip
+          scripts/macos-dmg.sh dist/Remvia.app remvia-macos-${{ matrix.arch }}.dmg
       - uses: actions/upload-artifact@v4
         with:
           name: remvia-macos-${{ matrix.arch }}
-          path: remvia-macos-${{ matrix.arch }}.zip
+          path: remvia-macos-${{ matrix.arch }}.dmg
           retention-days: 30
 
   android:

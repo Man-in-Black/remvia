@@ -64,8 +64,8 @@ GitHub Actions baut bei jedem Push (Workflow „Clients“):
 
 | Artefakt | Inhalt |
 |---|---|
-| `remvia-windows-x64` | `remvia-agent.exe` und `remvia-ui.exe` (ZIP) |
-| `remvia-macos-arm64`, `remvia-macos-x86_64` | `Remvia.app` (ZIP, ad-hoc signiert) |
+| `remvia-windows-x64` | Installer `remvia-windows-x64-setup.exe` und ZIP zum Entpacken |
+| `remvia-macos-arm64`, `remvia-macos-x86_64` | `Remvia.app` als DMG (ad-hoc signiert) |
 | `remvia-android` | `remvia-android.apk` (arm64 und x86_64) |
 
 Download z. B. mit `gh run download -n remvia-windows-x64`. Bei Tags `v*` landen die Pakete zusätzlich im GitHub-Release.
@@ -168,9 +168,17 @@ Freigabedialog alle Bildschirme auswählen.
 
 ### Windows
 
-ZIP entpacken und `remvia-agent.exe` starten; `remvia-ui.exe` muss daneben
-liegen. Aus einer Konsole gestartet, erscheinen Log und Unterbefehle
-(`remvia-agent.exe status`) dort.
+`remvia-windows-x64-setup.exe` ausführen (ab Windows 10 1809). Der Installer
+braucht keine Administratorrechte und installiert nach
+`%LOCALAPPDATA%\Programs\Remvia` (wahlweise für alle Benutzer). Er legt einen
+Startmenü-Eintrag an und auf Wunsch einen Autostart bei der Anmeldung. Updates
+lassen sich einfach darüber installieren; laufende Instanzen beendet der
+Installer vorher. Der Installer ist nicht signiert, daher warnt SmartScreen
+beim ersten Start: „Weitere Informationen“ → „Trotzdem ausführen“.
+
+Ohne Installation: ZIP entpacken und `remvia-agent.exe` starten;
+`remvia-ui.exe` muss daneben liegen. Aus einer Konsole gestartet, erscheinen
+Log und Unterbefehle (`remvia-agent.exe status`) dort.
 
 - Aufnahme per Windows Graphics Capture, Eingaben per `SendInput`.
 - Einschränkungen eines normalen Benutzerprozesses: Fenster mit
@@ -181,23 +189,29 @@ liegen. Aus einer Konsole gestartet, erscheinen Log und Unterbefehle
 Selbst bauen: libvpx über vcpkg (`vcpkg install libvpx:x64-windows-static-md`),
 dann `VPX_LIB_DIR` (Ordner mit `libvpx.lib`), `VPX_INCLUDE_DIR`, `VPX_VERSION`
 und `VPX_STATIC=1` setzen, LLVM für bindgen installieren. Siehe
-`.github/workflows/clients.yml`.
+`.github/workflows/clients.yml`. Den Installer baut Inno Setup 6 aus
+`packaging/windows/remvia.iss`.
 
 ### macOS
 
-`Remvia.app` nach „Programme“ ziehen und starten (ab macOS 12.3). Beim ersten
+DMG öffnen, `Remvia.app` auf „Applications“ ziehen und starten (ab macOS
+12.3; `arm64` für Apple-Chips, `x86_64` für Intel). Beim ersten
 Start fragt macOS nach zwei Freigaben unter **Systemeinstellungen →
 Datenschutz & Sicherheit**:
 
 - **Bildschirmaufnahme** – für das Bild. Danach Remvia neu starten.
 - **Bedienungshilfen** – für Maus und Tastatur.
 
-Die App ist nur ad-hoc signiert: beim ersten Öffnen per Rechtsklick → „Öffnen“
-bestätigen. Nach einem Update müssen die Freigaben ggf. neu erteilt werden.
+Die App ist nur ad-hoc signiert und nicht notarisiert. Beim ersten Öffnen
+blockiert macOS sie daher. Dann unter **Systemeinstellungen → Datenschutz &
+Sicherheit** „Dennoch öffnen“ wählen (bis macOS 14 auch per Rechtsklick →
+„Öffnen“). Nach einem Update müssen die Freigaben ggf. neu erteilt werden.
 
 Selbst bauen: `scripts/build-libvpx.sh macos-arm64 <libvpx-quellen> <prefix>`,
 dann wie unter Windows `VPX_*` setzen, `cargo build --release` und
-`scripts/macos-bundle.sh target/release Remvia.app`.
+`scripts/macos-bundle.sh target/release Remvia.app`, für das DMG
+`scripts/macos-dmg.sh Remvia.app Remvia.dmg`. Die Icons erzeugt
+`packaging/make-icons.py` aus der Logo-Geometrie.
 
 ### Android
 
