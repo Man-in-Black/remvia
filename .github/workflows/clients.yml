@@ -128,9 +128,9 @@ jobs:
           retention-days: 30
 
   linux:
-    # Ältestes unterstütztes Ubuntu: Die glibc-Version des Build-Systems ist
-    # die Mindestversion auf den Zielrechnern.
-    runs-on: ubuntu-22.04
+    # Die glibc-Version des Build-Systems ist die Mindestversion auf den
+    # Zielrechnern. Älter als 24.04 geht nicht: libspa 0.8 braucht PipeWire ≥ 1.0.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -144,7 +144,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/vpx
-          key: libvpx-${{ env.LIBVPX_VERSION }}-linux-x86_64-ubuntu22.04-v1
+          key: libvpx-${{ env.LIBVPX_VERSION }}-linux-x86_64-ubuntu24.04-v1
       - name: libvpx bauen (statisch, nur VP8)
         if: steps.vpx-cache.outputs.cache-hit != 'true'
         run: |

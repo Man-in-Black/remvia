@@ -174,7 +174,7 @@ Freigabedialog alle Bildschirme auswählen.
 
 ### Linux
 
-Debian/Ubuntu (ab Ubuntu 22.04 bzw. Debian 12):
+Debian/Ubuntu (ab Ubuntu 24.04 bzw. Debian 13):
 
 ```bash
 sudo apt install ./remvia_<version>_amd64.deb
@@ -182,8 +182,8 @@ sudo apt install ./remvia_<version>_amd64.deb
 
 Andere Distributionen: `remvia-linux-x86_64.tar.gz` entpacken und
 `remvia/install.sh` ausführen (installiert ohne Root nach `~/.local`, mit
-`--autostart` zusätzlich in den Autostart). Gebraucht werden glibc ab 2.35,
-PipeWire und xdg-desktop-portal mit dem Backend des Desktops (z. B.
+`--autostart` zusätzlich in den Autostart). Gebraucht werden glibc ab 2.39,
+PipeWire ab 1.0 und xdg-desktop-portal mit dem Backend des Desktops (z. B.
 `xdg-desktop-portal-kde` oder `-gnome`). libvpx ist eingebaut.
 
 Danach „Remvia“ im Anwendungsmenü starten. Für den Start bei der Anmeldung
