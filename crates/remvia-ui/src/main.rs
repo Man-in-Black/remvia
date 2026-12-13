@@ -18,6 +18,7 @@ mod dialogs;
 mod home;
 mod http;
 mod store;
+mod theme;
 mod view;
 
 use std::{io::BufRead, time::Duration};

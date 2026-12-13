@@ -13,6 +13,8 @@ use std::{
 use eframe::egui;
 use remvia_proto::UiLine as Line;
 
+use crate::theme;
+
 pub fn emit(line: &Line) {
     if let Ok(json) = serde_json::to_string(line) {
         let mut out = std::io::stdout().lock();
@@ -29,12 +31,7 @@ pub fn options(size: [f32; 2], resizable: bool) -> eframe::NativeOptions {
 
 pub fn base_options(size: [f32; 2], resizable: bool) -> eframe::NativeOptions {
     eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_app_id("remvia")
-            .with_title("Remvia Fernwartung")
-            .with_inner_size(size)
-            .with_min_inner_size([320.0, 160.0])
-            .with_resizable(resizable),
+        viewport: theme::viewport("Remvia", size).with_min_inner_size([360.0, 220.0]).with_resizable(resizable),
         ..Default::default()
     }
 }
@@ -46,47 +43,61 @@ pub fn run_confirm(viewer: String, code: String, timeout: Duration) -> i32 {
     let allowed2 = allowed.clone();
     let started = Instant::now();
 
-    let res = eframe::run_ui_native("remvia-confirm", options([460.0, 250.0], false), move |ui, _| {
+    let res = eframe::run_ui_native("remvia-confirm", options([440.0, 360.0], false), move |ui, _| {
         let ctx = ui.ctx().clone();
+        theme::ensure(&ctx);
         let left = timeout.saturating_sub(started.elapsed());
         if left.is_zero() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        ctx.request_repaint_after(Duration::from_millis(250));
+        ctx.request_repaint_after(Duration::from_millis(100));
+        let p = theme::pal(ui);
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.add_space(4.0);
-            ui.heading("Fernwartungs-Anfrage");
-            ui.add_space(8.0);
-            ui.label(format!(
-                "„{viewer}“ möchte auf diesen Computer zugreifen und ihn steuern."
-            ));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.label("Sicherheitscode:");
-                ui.label(egui::RichText::new(&code).monospace().strong().size(22.0));
-            });
-            ui.label(
-                egui::RichText::new(
-                    "Lassen Sie sich den Code vom Anfragenden nennen. Stimmt er nicht überein, lehnen Sie ab.",
-                )
-                .small()
-                .weak(),
-            );
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                if ui.button("Ablehnen").clicked() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                let allow = egui::Button::new(egui::RichText::new("Zulassen").strong());
-                if ui.add(allow).clicked() {
-                    allowed2.store(true, Ordering::SeqCst);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new(format!("{} s", left.as_secs())).weak());
+        egui::Panel::bottom("aktionen")
+            .frame(theme::bar_frame(ui, p.bg).inner_margin(egui::Margin { left: 20, right: 20, top: 4, bottom: 18 }))
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                // Restzeit als feiner Balken
+                let frac = left.as_secs_f32() / timeout.as_secs_f32().max(1.0);
+                let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), egui::Sense::hover());
+                ui.painter().rect_filled(bar, 2.0, p.subtle);
+                let mut done = bar;
+                done.set_width(bar.width() * frac);
+                ui.painter().rect_filled(done, 2.0, if frac < 0.25 { p.warn } else { p.accent });
+                ui.add_space(4.0);
+                ui.label(theme::hint(ui, format!("Wird in {} s automatisch abgelehnt.", left.as_secs().max(1))));
+                ui.add_space(8.0);
+                ui.columns(2, |cols| {
+                    if theme::wide_button(&mut cols[0], "Ablehnen", theme::Kind::Secondary).clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    if theme::wide_button(&mut cols[1], "Zulassen", theme::Kind::Primary).clicked() {
+                        allowed2.store(true, Ordering::SeqCst);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
                 });
             });
+
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(20, 18))).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                theme::logo(ui, 40.0);
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(theme::title("Fernwartungs-Anfrage", 18.0));
+                    ui.label(theme::muted(ui, format!("{viewer} möchte auf diesen Computer zugreifen.")));
+                });
+            });
+            ui.add_space(14.0);
+            theme::card(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    theme::section(ui, "Sicherheitscode");
+                    ui.add_space(2.0);
+                    ui.label(theme::digits(&code, 32.0).color(p.text));
+                });
+            });
+            ui.add_space(10.0);
+            ui.label(theme::hint(ui, "Lassen Sie sich den Code vom Anfragenden nennen. Stimmt er nicht überein, lehnen Sie ab."));
         });
     });
     if let Err(e) = res {
@@ -134,57 +145,55 @@ impl eframe::App for SessionApp {
             emit(&Line::End);
         }
 
-        egui::Panel::top("kopf").show(ui, |ui| {
-            ui.add_space(4.0);
+        let p = theme::pal(ui);
+        egui::Panel::top("kopf").frame(theme::bar_frame(ui, p.surface)).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("●").color(egui::Color32::from_rgb(229, 72, 77)));
-                ui.strong(format!("Fernwartung aktiv: {}", self.viewer));
+                theme::pill(ui, p.danger, "Live", true);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.label(theme::strong("Fernwartung aktiv"));
+                    ui.label(theme::hint(ui, &self.viewer));
+                });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Sitzung beenden").clicked() && !self.ended {
+                    if theme::small_button(ui, "Beenden", theme::Kind::Danger).clicked() && !self.ended {
                         self.ended = true;
                         emit(&Line::End);
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
             });
-            ui.add_space(4.0);
         });
 
-        egui::Panel::bottom("eingabe").show(ui, |ui| {
-            ui.add_space(4.0);
+        egui::Panel::bottom("eingabe").frame(theme::bar_frame(ui, p.surface)).show(ui, |ui| {
             ui.horizontal(|ui| {
-                let field = egui::TextEdit::singleline(&mut self.input)
+                let field = theme::input(&mut self.input)
                     .hint_text("Nachricht an den Techniker …")
-                    .desired_width(ui.available_width() - 80.0);
+                    .desired_width(ui.available_width() - 84.0);
                 let resp = ui.add(field);
                 let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if (ui.button("Senden").clicked() || enter) && !self.input.trim().is_empty() {
+                let send = theme::button(ui, "Senden", theme::Kind::Primary).clicked();
+                if (send || enter) && !self.input.trim().is_empty() {
                     let text = std::mem::take(&mut self.input);
                     emit(&Line::Chat { text: text.clone() });
                     self.messages.lock().unwrap().push(ChatMsg { mine: true, text });
                     resp.request_focus();
                 }
             });
-            ui.add_space(4.0);
         });
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .stick_to_bottom(true)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    let msgs = self.messages.lock().unwrap();
-                    if msgs.is_empty() {
-                        ui.label(egui::RichText::new("Noch keine Nachrichten.").weak());
-                    }
-                    for m in msgs.iter() {
-                        let who = if m.mine { "Sie" } else { self.viewer.as_str() };
-                        ui.horizontal_wrapped(|ui| {
-                            ui.strong(format!("{who}:"));
-                            ui.label(&m.text);
-                        });
-                    }
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(14, 12))).show(ui, |ui| {
+            let msgs = self.messages.lock().unwrap();
+            if msgs.is_empty() {
+                ui.centered_and_justified(|ui| {
+                    ui.label(theme::muted(ui, "Hier erscheinen Nachrichten des Technikers."));
                 });
+                return;
+            }
+            egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
+                for m in msgs.iter() {
+                    theme::bubble(ui, m.mine, if m.mine { "Sie" } else { self.viewer.as_str() }, &m.text);
+                }
+            });
         });
     }
 }
@@ -196,12 +205,13 @@ pub fn run_session(viewer: String) -> i32 {
 
     let res = eframe::run_native(
         "remvia-session",
-        options([420.0, 360.0], true),
+        options([420.0, 480.0], true),
         Box::new({
             let messages = messages.clone();
             let unseen = unseen.clone();
             let agent_gone = agent_gone.clone();
             move |cc| {
+                theme::install(&cc.egui_ctx);
                 // Nachrichten vom Agent lesen
                 let ctx = cc.egui_ctx.clone();
                 let (m, u, g) = (messages.clone(), unseen.clone(), agent_gone.clone());

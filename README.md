@@ -268,3 +268,5 @@ spielen.
 ## Lizenz
 
 Remvia steht unter der [Apache License 2.0](LICENSE).
+
+Die eingebettete Schrift [Inter](https://rsms.me/inter/) steht unter der SIL Open Font License 1.1 ([Lizenztext](crates/remvia-ui/assets/fonts/Inter-LICENSE.txt)).

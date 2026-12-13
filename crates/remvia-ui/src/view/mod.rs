@@ -15,14 +15,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Color32};
 use remvia_core::auth::{derive_key, password_response, security_code};
 use remvia_proto::{
     auth_message, AgentControl, DirEntry, FileMessage, InputEvent, MonitorInfo, MouseButton, ViewerControl,
     ALL_MONITORS, FILE_CHUNK_SIZE,
 };
 
-use crate::store::{self, Store};
+use crate::{
+    store::{self, Store},
+    theme::{self, Kind},
+};
 use net::{FileOut, NetCmd, NetEvent};
 
 pub struct Options {
@@ -36,11 +39,8 @@ pub struct Options {
 
 pub fn run(opts: Options) -> i32 {
     let native = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_app_id("remvia-viewer")
-            .with_title(format!("Remvia – {}", store::format_id(&opts.device_id)))
-            .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([480.0, 320.0]),
+        viewport: theme::viewport(&format!("Remvia – {}", store::format_id(&opts.device_id)), [1280.0, 800.0])
+            .with_min_inner_size([560.0, 360.0]),
         ..Default::default()
     };
     let res = eframe::run_native("remvia-viewer", native, Box::new(move |cc| Ok(Box::new(Viewer::new(cc, opts)))));
@@ -172,6 +172,7 @@ pub struct Viewer {
 
 impl Viewer {
     fn new(cc: &eframe::CreationContext<'_>, opts: Options) -> Self {
+        theme::install(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
         let (ev_tx, events) = stdmpsc::channel();
         let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx.request_repaint());
@@ -676,105 +677,133 @@ impl Viewer {
     // -------------------------------------------------------------- Oberfläche
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.strong(if self.hostname.is_empty() { store::format_id(&self.opts.device_id) } else { self.hostname.clone() });
-            if !self.code.is_empty() {
-                ui.label(RichText::new(format!("🔒 {}", self.code)).color(Color32::from_rgb(48, 164, 108)))
-                    .on_hover_text(format!(
-                        "Ende-zu-Ende verschlüsselt ({}). Der Sicherheitscode muss mit dem auf dem Gerät übereinstimmen.",
-                        self.secure_how
-                    ));
-            }
-            if self.auth == Auth::Done && self.image_size[0] > 0 {
-                ui.label(RichText::new(format!("{}×{} · {} fps", self.image_size[0], self.image_size[1], self.fps)).weak());
-            }
-            ui.separator();
-            let Some(info) = &self.info else { return };
-            let (monitors, current, control, clip, files) =
-                (info.monitors.clone(), info.monitor, info.control, info.clipboard, info.files);
-
-            if monitors.len() > 1 {
-                let label = |i: u32| {
-                    if i == ALL_MONITORS {
-                        "Alle Monitore".to_string()
-                    } else {
-                        monitors.iter().find(|m| m.index == i).map(|m| format!("{} ({}×{})", m.name, m.width, m.height)).unwrap_or_default()
-                    }
-                };
-                let mut sel = current;
-                egui::ComboBox::from_id_salt("monitor").selected_text(label(current)).show_ui(ui, |ui| {
-                    for m in &monitors {
-                        ui.selectable_value(&mut sel, m.index, label(m.index));
-                    }
-                    ui.selectable_value(&mut sel, ALL_MONITORS, "Alle Monitore");
-                });
-                if sel != current {
-                    self.ctrl(&ViewerControl::SelectMonitor { index: sel });
+        let p = theme::pal(ui);
+        ui.horizontal(|ui| {
+            let name = if self.hostname.is_empty() { store::format_id(&self.opts.device_id) } else { self.hostname.clone() };
+            theme::avatar(ui, &name, Some(self.auth == Auth::Done && self.closed.is_none()));
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.label(theme::strong(&name));
+                let mut meta = store::format_id(&self.opts.device_id);
+                if self.auth == Auth::Done && self.image_size[0] > 0 {
+                    meta = format!("{meta} · {}×{} · {} fps", self.image_size[0], self.image_size[1], self.fps);
                 }
+                ui.label(theme::hint(ui, meta));
+            });
+            if !self.code.is_empty() {
+                ui.add_space(4.0);
+                theme::pill(ui, p.success, &format!("Verschlüsselt · {}", self.code), false).on_hover_text(format!(
+                    "Ende-zu-Ende verschlüsselt ({}). Der Sicherheitscode muss mit dem auf dem Gerät übereinstimmen.",
+                    self.secure_how
+                ));
             }
-            if control {
-                ui.menu_button("Tasten", |ui| {
-                    for (label, keys) in COMBOS {
-                        if ui.button(label).clicked() {
-                            self.combo(keys);
-                            ui.close();
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::small_button(ui, "Trennen", Kind::Danger).clicked() {
+                    let _ = self.net.cmds.send(NetCmd::Close);
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                let Some(info) = &self.info else { return };
+                let (monitors, current, control, clip, files) =
+                    (info.monitors.clone(), info.monitor, info.control, info.clipboard, info.files);
+
+                let chat = if self.unread > 0 { format!("Chat · {}", self.unread) } else { "Chat".into() };
+                let kind = if self.panel == Panel::Chat { Kind::Active } else { Kind::Secondary };
+                if theme::small_button(ui, &chat, kind).clicked() {
+                    self.panel = if self.panel == Panel::Chat { Panel::None } else { Panel::Chat };
+                    self.unread = 0;
+                }
+                if files {
+                    let kind = if self.panel == Panel::Files { Kind::Active } else { Kind::Secondary };
+                    if theme::small_button(ui, "Dateien", kind).clicked() {
+                        self.panel = if self.panel == Panel::Files { Panel::None } else { Panel::Files };
+                        if self.panel == Panel::Files && self.dir.is_none() {
+                            self.ctrl(&ViewerControl::ListDir { path: None });
+                        }
+                    }
+                }
+                ui.add_space(4.0);
+
+                ui.menu_button(theme::strong("Optionen ▾").size(13.0), |ui| {
+                    ui.set_min_width(220.0);
+                    theme::section(ui, "Qualität");
+                    let mut q = self.quality;
+                    for (i, (label, ..)) in QUALITY.iter().enumerate() {
+                        ui.radio_value(&mut q, i, *label);
+                    }
+                    if q != self.quality {
+                        self.quality = q;
+                        let (_, fps, kbps) = QUALITY[q];
+                        self.ctrl(&ViewerControl::SetQuality { fps, bitrate_kbps: kbps });
+                    }
+                    if clip || control {
+                        ui.separator();
+                        theme::section(ui, "Zwischenablage");
+                    }
+                    if clip {
+                        let before = self.clip_sync;
+                        ui.horizontal(|ui| {
+                            theme::toggle(ui, &mut self.clip_sync);
+                            ui.label("Automatisch abgleichen");
+                        });
+                        if before != self.clip_sync {
+                            self.ctrl(&ViewerControl::SetClipboardSync { enabled: self.clip_sync });
+                            self.clip_last = None;
+                        }
+                    }
+                    if control
+                        && ui.button("Als Tastatureingabe senden").on_hover_text("Text der lokalen Zwischenablage auf dem Gerät eintippen").clicked()
+                    {
+                        if let Some(text) = self.clipboard.as_mut().and_then(|c| c.get_text().ok()) {
+                            self.ctrl(&ViewerControl::TypeText { text });
+                        }
+                        ui.close();
+                    }
+                    if control {
+                        ui.separator();
+                        theme::section(ui, "Tastenkombinationen");
+                        for (label, keys) in COMBOS {
+                            if ui.button(label).clicked() {
+                                self.combo(keys);
+                                ui.close();
+                            }
                         }
                     }
                 });
-            }
-            let mut q = self.quality;
-            egui::ComboBox::from_id_salt("quality").selected_text(QUALITY[q].0).show_ui(ui, |ui| {
-                for (i, (label, ..)) in QUALITY.iter().enumerate() {
-                    ui.selectable_value(&mut q, i, *label);
+
+                if monitors.len() > 1 {
+                    let label = |i: u32| {
+                        if i == ALL_MONITORS {
+                            "Alle Monitore".to_string()
+                        } else {
+                            monitors.iter().find(|m| m.index == i).map(|m| format!("{} ({}×{})", m.name, m.width, m.height)).unwrap_or_default()
+                        }
+                    };
+                    let mut sel = current;
+                    egui::ComboBox::from_id_salt("monitor").selected_text(label(current)).width(190.0).show_ui(ui, |ui| {
+                        for m in &monitors {
+                            ui.selectable_value(&mut sel, m.index, label(m.index));
+                        }
+                        ui.selectable_value(&mut sel, ALL_MONITORS, "Alle Monitore");
+                    });
+                    if sel != current {
+                        self.ctrl(&ViewerControl::SelectMonitor { index: sel });
+                    }
                 }
             });
-            if q != self.quality {
-                self.quality = q;
-                let (_, fps, kbps) = QUALITY[q];
-                self.ctrl(&ViewerControl::SetQuality { fps, bitrate_kbps: kbps });
-            }
-            if clip {
-                let before = self.clip_sync;
-                ui.checkbox(&mut self.clip_sync, "Zwischenablage");
-                if before != self.clip_sync {
-                    self.ctrl(&ViewerControl::SetClipboardSync { enabled: self.clip_sync });
-                    self.clip_last = None;
-                }
-            }
-            if control
-                && ui.button("⌨ Zwischenablage tippen").on_hover_text("Text der lokalen Zwischenablage auf dem Gerät eintippen").clicked()
-            {
-                if let Some(text) = self.clipboard.as_mut().and_then(|c| c.get_text().ok()) {
-                    self.ctrl(&ViewerControl::TypeText { text });
-                }
-            }
-            if files && ui.selectable_label(self.panel == Panel::Files, "Dateien").clicked() {
-                self.panel = if self.panel == Panel::Files { Panel::None } else { Panel::Files };
-                if self.panel == Panel::Files && self.dir.is_none() {
-                    self.ctrl(&ViewerControl::ListDir { path: None });
-                }
-            }
-            let chat = if self.unread > 0 { format!("Chat ({})", self.unread) } else { "Chat".into() };
-            if ui.selectable_label(self.panel == Panel::Chat, chat).clicked() {
-                self.panel = if self.panel == Panel::Chat { Panel::None } else { Panel::Chat };
-                self.unread = 0;
-            }
-            if ui.button(RichText::new("Trennen").color(Color32::from_rgb(229, 72, 77))).clicked() {
-                let _ = self.net.cmds.send(NetCmd::Close);
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            }
         });
     }
 
     fn side_panel(&mut self, ui: &mut egui::Ui) {
+        let p = theme::pal(ui);
         match self.panel {
             Panel::Chat => {
-                ui.heading("Chat");
-                egui::Panel::bottom("chat-input").show(ui, |ui| {
+                ui.label(theme::title("Chat", 16.0));
+                egui::Panel::bottom("chat-input").frame(egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: 8, bottom: 0 })).show_separator_line(false).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let r = ui.add(egui::TextEdit::singleline(&mut self.chat_input).hint_text("Nachricht …").desired_width(ui.available_width() - 70.0));
+                        let r = ui.add(theme::input(&mut self.chat_input).hint_text("Nachricht …").desired_width(ui.available_width() - 84.0));
                         let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if (ui.button("Senden").clicked() || enter) && !self.chat_input.trim().is_empty() {
+                        if (theme::button(ui, "Senden", Kind::Primary).clicked() || enter) && !self.chat_input.trim().is_empty() {
                             let text = std::mem::take(&mut self.chat_input);
                             self.ctrl(&ViewerControl::Chat { text: text.clone() });
                             self.chat.push((true, text));
@@ -782,24 +811,22 @@ impl Viewer {
                         }
                     });
                 });
+                if self.chat.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(theme::muted(ui, "Noch keine Nachrichten. Der Benutzer am Gerät sieht Ihre Nachrichten in seinem Sitzungsfenster."));
+                }
                 egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
-                    if self.chat.is_empty() {
-                        ui.label(RichText::new("Noch keine Nachrichten.").weak());
-                    }
                     for (mine, text) in &self.chat {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.strong(if *mine { "Sie:" } else { "Gerät:" });
-                            ui.label(text);
-                        });
+                        theme::bubble(ui, *mine, if *mine { "Sie" } else { "Gerät" }, text);
                     }
                 });
             }
             Panel::Files => {
-                ui.heading("Dateien");
-                ui.label(RichText::new("Dateien auf das Fenster ziehen oder Pfad angeben:").small());
+                ui.label(theme::title("Dateien", 16.0));
+                ui.label(theme::hint(ui, "Dateien auf das Fenster ziehen oder Pfad angeben."));
                 ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.upload_path).hint_text("/pfad/zur/datei").desired_width(ui.available_width() - 90.0));
-                    if ui.button("Hochladen").clicked() && !self.upload_path.trim().is_empty() {
+                    ui.add(theme::input(&mut self.upload_path).hint_text("/pfad/zur/datei").desired_width(ui.available_width() - 110.0));
+                    if theme::button(ui, "Hochladen", Kind::Secondary).clicked() && !self.upload_path.trim().is_empty() {
                         let p = PathBuf::from(self.upload_path.trim());
                         self.upload_path.clear();
                         self.upload(p);
@@ -807,52 +834,64 @@ impl Viewer {
                 });
                 let open_uploads: Vec<String> = self.uploads.lock().unwrap().iter().map(|(_, n)| n.clone()).collect();
                 for n in open_uploads {
-                    ui.label(RichText::new(format!("↑ {n} …")).small());
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(theme::hint(ui, format!("Lade hoch: {n}")));
+                    });
                 }
                 if let Some(d) = &self.download {
-                    let p = if d.size > 0 { d.received as f32 / d.size as f32 } else { 0.0 };
-                    ui.add(egui::ProgressBar::new(p).text(format!("↓ {}", d.name)));
+                    let frac = if d.size > 0 { d.received as f32 / d.size as f32 } else { 0.0 };
+                    ui.add(egui::ProgressBar::new(frac).text(format!("↓ {}", d.name)).corner_radius(6.0));
                 }
                 for t in self.transfers.iter().rev().take(5) {
-                    let color = if t.error { Color32::from_rgb(229, 72, 77) } else { ui.visuals().weak_text_color() };
-                    ui.label(RichText::new(&t.text).small().color(color));
-                    if let Some(p) = t.progress {
-                        ui.add(egui::ProgressBar::new(p));
+                    let color = if t.error { p.danger } else { p.muted };
+                    ui.label(egui::RichText::new(&t.text).size(12.5).color(color));
+                    if let Some(f) = t.progress {
+                        ui.add(egui::ProgressBar::new(f).corner_radius(6.0));
                     }
                 }
-                ui.horizontal(|ui| {
-                    if ui.small_button("Download-Ordner öffnen").clicked() {
-                        let dir = dirs::download_dir().unwrap_or_else(std::env::temp_dir).join("Remvia");
-                        let _ = std::fs::create_dir_all(&dir);
-                        store::open_external(&dir.display().to_string());
-                    }
-                });
-                ui.separator();
+                if theme::small_button(ui, "Download-Ordner öffnen", Kind::Ghost).clicked() {
+                    let dir = dirs::download_dir().unwrap_or_else(std::env::temp_dir).join("Remvia");
+                    let _ = std::fs::create_dir_all(&dir);
+                    store::open_external(&dir.display().to_string());
+                }
+                ui.add_space(4.0);
                 let mut nav: Option<Option<String>> = None;
                 let mut download: Option<String> = None;
                 if let Some((path, parent, entries)) = &self.dir {
-                    ui.horizontal(|ui| {
-                        if ui.add_enabled(parent.is_some(), egui::Button::new("↑")).clicked() {
-                            nav = Some(parent.clone());
-                        }
-                        ui.label(RichText::new(path).small().monospace());
-                    });
-                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                        for e in entries {
-                            let full = format!("{}/{}", path.trim_end_matches('/'), e.name);
-                            if e.is_dir {
-                                if ui.selectable_label(false, format!("📁 {}", e.name)).clicked() {
-                                    nav = Some(Some(full));
+                    egui::Frame::new()
+                        .fill(p.surface)
+                        .stroke(egui::Stroke::new(1.0, p.border))
+                        .corner_radius(10)
+                        .inner_margin(8)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.add_enabled_ui(parent.is_some(), |ui| {
+                                    if theme::small_button(ui, "↑", Kind::Secondary).on_hover_text("Übergeordneter Ordner").clicked() {
+                                        nav = Some(parent.clone());
+                                    }
+                                });
+                                ui.add(egui::Label::new(egui::RichText::new(path).size(12.5).monospace().color(p.muted)).truncate());
+                            });
+                            theme::divider(ui);
+                            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                                for e in entries {
+                                    let full = format!("{}/{}", path.trim_end_matches('/'), e.name);
+                                    if e.is_dir {
+                                        if ui.selectable_label(false, format!("📁  {}", e.name)).clicked() {
+                                            nav = Some(Some(full));
+                                        }
+                                    } else if ui
+                                        .selectable_label(false, format!("📄  {}   {}", e.name, human(e.size)))
+                                        .on_hover_text("Herunterladen")
+                                        .clicked()
+                                    {
+                                        download = Some(full);
+                                    }
                                 }
-                            } else if ui
-                                .selectable_label(false, format!("📄 {}  ({})", e.name, human(e.size)))
-                                .on_hover_text("Herunterladen")
-                                .clicked()
-                            {
-                                download = Some(full);
-                            }
-                        }
-                    });
+                            });
+                        });
                 }
                 if let Some(p) = nav {
                     self.ctrl(&ViewerControl::ListDir { path: p });
@@ -870,42 +909,77 @@ impl Viewer {
     fn auth_overlay(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
         let (title, text): (&str, String) = match &self.auth {
-            Auth::Waiting => ("Verbinde", self.status.clone()),
+            Auth::Waiting => ("Verbinde …", self.status.clone()),
             Auth::Checking => ("Anmeldung", "Kennwort wird geprüft …".into()),
             Auth::Confirming => (
                 "Warte auf Bestätigung",
                 "Der Benutzer am Gerät muss den Zugriff zulassen. Nennen Sie ihm bei Bedarf den Sicherheitscode.".into(),
             ),
-            Auth::Password(msg) => ("Kennwort", msg.clone().unwrap_or_else(|| "Kennwort des Geräts eingeben.".into())),
+            Auth::Password(msg) => ("Kennwort eingeben", msg.clone().unwrap_or_else(|| "Geben Sie das Kennwort des Geräts ein.".into())),
             Auth::Done => return,
         };
-        egui::Area::new(egui::Id::unique("auth")).fixed_pos(rect.center() - egui::vec2(180.0, 110.0)).show(ui.ctx(), |ui| {
-            egui::Frame::popup(ui.style()).inner_margin(16.0).show(ui, |ui| {
-                ui.set_width(360.0);
-                ui.heading(title);
-                ui.label(text);
-                if !self.code.is_empty() && matches!(self.auth, Auth::Confirming | Auth::Password(_)) {
+        let busy = matches!(self.auth, Auth::Waiting | Auth::Checking | Auth::Confirming);
+        egui::Area::new(egui::Id::unique("auth")).pivot(egui::Align2::CENTER_CENTER).fixed_pos(rect.center()).show(ui.ctx(), |ui| {
+            let p = theme::pal(ui);
+            egui::Frame::new()
+                .fill(p.surface)
+                .stroke(egui::Stroke::new(1.0, p.border))
+                .corner_radius(14)
+                .inner_margin(22)
+                .shadow(ui.visuals().popup_shadow)
+                .show(ui, |ui| {
+                    ui.set_width(360.0);
                     ui.horizontal(|ui| {
-                        ui.label("Sicherheitscode:");
-                        ui.label(RichText::new(&self.code).monospace().strong().size(20.0));
+                        theme::logo(ui, 36.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.label(theme::title(title, 17.0));
+                            let name = if self.hostname.is_empty() { store::format_id(&self.opts.device_id) } else { self.hostname.clone() };
+                            ui.label(theme::hint(ui, name));
+                        });
                     });
-                }
-                let can_pw = self.challenge.as_ref().is_some_and(|c| c.password);
-                if matches!(self.auth, Auth::Password(_)) || (self.auth == Auth::Confirming && can_pw) {
                     ui.add_space(6.0);
-                    let r = ui.add(egui::TextEdit::singleline(&mut self.password).password(true).hint_text("Kennwort"));
-                    ui.checkbox(&mut self.remember, "Für dieses Gerät merken");
-                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if (ui.button("Anmelden").clicked() || enter) && !self.password.is_empty() {
-                        let pw = std::mem::take(&mut self.password);
-                        self.start_password(pw);
+                    ui.horizontal_wrapped(|ui| {
+                        if busy {
+                            ui.spinner();
+                        }
+                        ui.label(theme::muted(ui, text));
+                    });
+                    if !self.code.is_empty() && matches!(self.auth, Auth::Confirming | Auth::Password(_)) {
+                        ui.add_space(4.0);
+                        egui::Frame::new().fill(p.subtle).corner_radius(10).inner_margin(10).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.vertical_centered(|ui| {
+                                theme::section(ui, "Sicherheitscode");
+                                ui.label(theme::digits(&self.code, 24.0).color(p.text));
+                            });
+                        });
                     }
-                }
-                if matches!(self.auth, Auth::Password(_)) && self.challenge.as_ref().is_some_and(|c| c.confirm) && ui.button("Stattdessen Bestätigung am Gerät anfragen").clicked() {
-                    self.ctrl(&ViewerControl::AuthConfirm { viewer_name: self.viewer_name() });
-                    self.auth = Auth::Confirming;
-                }
-            });
+                    let can_pw = self.challenge.as_ref().is_some_and(|c| c.password);
+                    if matches!(self.auth, Auth::Password(_)) || (self.auth == Auth::Confirming && can_pw) {
+                        ui.add_space(6.0);
+                        let r = ui.add(theme::input(&mut self.password).password(true).hint_text("Kennwort").desired_width(f32::INFINITY));
+                        if matches!(self.auth, Auth::Password(_)) && !r.has_focus() && self.password.is_empty() {
+                            r.request_focus();
+                        }
+                        ui.horizontal(|ui| {
+                            theme::toggle(ui, &mut self.remember);
+                            ui.label("Für dieses Gerät merken");
+                        });
+                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if (theme::wide_button(ui, "Anmelden", Kind::Primary).clicked() || enter) && !self.password.is_empty() {
+                            let pw = std::mem::take(&mut self.password);
+                            self.start_password(pw);
+                        }
+                    }
+                    if matches!(self.auth, Auth::Password(_))
+                        && self.challenge.as_ref().is_some_and(|c| c.confirm)
+                        && theme::wide_button(ui, "Stattdessen Bestätigung am Gerät anfragen", Kind::Ghost).clicked()
+                    {
+                        self.ctrl(&ViewerControl::AuthConfirm { viewer_name: self.viewer_name() });
+                        self.auth = Auth::Confirming;
+                    }
+                });
         });
     }
 }
@@ -964,13 +1038,12 @@ impl eframe::App for Viewer {
             }
         }
 
-        egui::Panel::top("werkzeuge").show(ui, |ui| {
-            ui.add_space(2.0);
+        let p = theme::pal(ui);
+        egui::Panel::top("werkzeuge").frame(egui::Frame::new().fill(p.surface).inner_margin(egui::Margin::symmetric(12, 8))).show(ui, |ui| {
             self.toolbar(ui);
-            ui.add_space(2.0);
         });
         if self.panel != Panel::None {
-            egui::Panel::right("seite").resizable(true).default_size(320.0).show(ui, |ui| {
+            egui::Panel::right("seite").resizable(true).default_size(340.0).frame(egui::Frame::new().fill(p.bg).inner_margin(14)).show(ui, |ui| {
                 if ui.input(|i| i.pointer.any_pressed()) && ui.rect_contains_pointer(ui.max_rect()) {
                     self.capture = false;
                 }
@@ -978,11 +1051,25 @@ impl eframe::App for Viewer {
             });
         }
 
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::BLACK)).show(ui, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::from_rgb(10, 11, 13))).show(ui, |ui| {
             let avail = ui.available_rect_before_wrap();
             if let Some(reason) = self.closed.clone() {
-                ui.centered_and_justified(|ui| {
-                    ui.label(RichText::new(format!("Sitzung beendet: {reason}")).color(Color32::WHITE).size(18.0));
+                egui::Area::new(egui::Id::unique("beendet")).pivot(egui::Align2::CENTER_CENTER).fixed_pos(avail.center()).show(ui.ctx(), |ui| {
+                    egui::Frame::new()
+                        .fill(p.surface)
+                        .stroke(egui::Stroke::new(1.0, p.border))
+                        .corner_radius(14)
+                        .inner_margin(22)
+                        .shadow(ui.visuals().popup_shadow)
+                        .show(ui, |ui| {
+                            ui.set_width(340.0);
+                            ui.label(theme::title("Sitzung beendet", 17.0));
+                            ui.label(theme::muted(ui, reason));
+                            ui.add_space(6.0);
+                            if theme::wide_button(ui, "Fenster schließen", Kind::Secondary).clicked() {
+                                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        });
                 });
                 return;
             }
@@ -996,7 +1083,7 @@ impl eframe::App for Viewer {
                 }
                 None => {
                     if self.auth == Auth::Done {
-                        ui.painter().text(avail.center(), egui::Align2::CENTER_CENTER, &self.status, egui::FontId::proportional(16.0), Color32::GRAY);
+                        ui.painter().text(avail.center(), egui::Align2::CENTER_CENTER, &self.status, theme::semibold(15.0), p.muted);
                     }
                     avail
                 }
