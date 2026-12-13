@@ -221,6 +221,12 @@ pub async fn security_headers(req: Request, next: Next) -> Response {
     h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
     h.insert("x-frame-options", HeaderValue::from_static("DENY"));
     h.insert("referrer-policy", HeaderValue::from_static("same-origin"));
+    // Weboberfläche und API immer neu prüfen lassen (Dateien kommen dann per
+    // If-Modified-Since als 304); sonst läuft nach einem Update im Browser
+    // noch eine Weile das alte `app.js`.
+    if !h.contains_key("cache-control") {
+        h.insert("cache-control", HeaderValue::from_static("no-cache"));
+    }
     h.insert(
         "content-security-policy",
         HeaderValue::from_static(
@@ -267,6 +273,7 @@ async fn info(State(app): State<AppState>, headers: HeaderMap) -> ApiResult<Json
     let user = current_user(&app, &headers).await;
     let setup_needed = app.db.run(db::user_count).await? == 0;
     Ok(Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
         "server_name": s.server_name,
         "local_login": s.local_login,
         "oidc": s.oidc_enabled().then(|| s.oidc_label.clone()),
