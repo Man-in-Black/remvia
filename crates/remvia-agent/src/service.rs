@@ -79,7 +79,9 @@ pub async fn run_service(cfg: config::AgentConfig, opts: Options) -> Result<()> 
     let mut cfg_rx = access.subscribe_config();
     loop {
         let server = access.config().server.unwrap_or_else(|| DEFAULT_SERVER.to_string());
-        let url = format!("{}/ws/agent", server.trim_end_matches('/'));
+        // Auch eine von Hand eingetragene https://-Adresse in der Konfiguration.
+        let base = normalize_server(&server).unwrap_or_else(|_| server.clone());
+        let url = format!("{base}/ws/agent");
         let connector = if url.starts_with("wss://") {
             Some(tls_connector(opts.ca_cert.as_deref())?)
         } else {
@@ -124,20 +126,46 @@ async fn server_changed(rx: &mut watch::Receiver<config::AgentConfig>, current: 
     }
 }
 
-/// Akzeptiert auch https://… bzw. http://… und wandelt in wss:// bzw. ws:// um.
+/// Server-Adresse wie im Browser (`https://remote.example.org`) in die
+/// WebSocket-Basis umwandeln, unter der der Agent `/ws/agent` erreicht.
+///
+/// - `https://…` → `wss://…`, `http://…` → `ws://…`, `wss://`/`ws://` bleiben.
+/// - Ohne Schema (`remote.example.org`) wird https angenommen.
+/// - Ein angehängtes `/ws/agent` bzw. `/ws/viewer` wird entfernt.
 pub fn normalize_server(input: &str) -> Result<String> {
-    let s = input.trim().trim_end_matches('/');
-    let s = if let Some(rest) = s.strip_prefix("https://") {
-        format!("wss://{rest}")
-    } else if let Some(rest) = s.strip_prefix("http://") {
-        format!("ws://{rest}")
-    } else {
-        s.to_string()
-    };
-    if !(s.starts_with("wss://") || s.starts_with("ws://")) || s.len() < 8 {
-        bail!("Server-Adresse muss mit https://, wss://, http:// oder ws:// beginnen");
+    let s = input.trim();
+    if s.is_empty() {
+        bail!("Bitte eine Server-Adresse angeben, z. B. https://remote.example.org");
     }
-    Ok(s)
+    let (scheme, rest) = match s.split_once("://") {
+        Some((scheme, rest)) => match scheme.to_ascii_lowercase().as_str() {
+            "https" | "wss" => ("wss", rest),
+            "http" | "ws" => ("ws", rest),
+            _ => bail!("Server-Adresse muss mit https:// oder http:// beginnen"),
+        },
+        None => ("wss", s),
+    };
+    let mut rest = rest.trim_end_matches('/');
+    for suffix in ["/ws/agent", "/ws/viewer"] {
+        if let Some(r) = rest.strip_suffix(suffix) {
+            rest = r.trim_end_matches('/');
+        }
+    }
+    if rest.is_empty() || rest.starts_with('/') || rest.contains(char::is_whitespace) {
+        bail!("Ungültige Server-Adresse: {input}");
+    }
+    Ok(format!("{scheme}://{rest}"))
+}
+
+/// Gespeicherte Server-Adresse so, wie man sie im Browser eingibt (https://…).
+pub fn server_display(server: &str) -> String {
+    if let Some(r) = server.strip_prefix("wss://") {
+        format!("https://{r}")
+    } else if let Some(r) = server.strip_prefix("ws://") {
+        format!("http://{r}")
+    } else {
+        server.to_string()
+    }
 }
 
 /// TLS-Konfiguration: System-Zertifikate plus optional eigene CA.
@@ -320,7 +348,7 @@ async fn handle_ui_request(
         UiLine::SetServer { url } => {
             let url = normalize_server(&url)?;
             access.update(|c| c.server = Some(url.clone()))?;
-            format!("Server geändert: {url}")
+            format!("Server geändert: {}", server_display(&url))
         }
         UiLine::Claim { token } => {
             outbox.send(AgentToServer::Claim { token }).context("keine Verbindung zum Server")?;
@@ -509,3 +537,37 @@ async fn handle(
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_https_wird_wss() {
+        assert_eq!(normalize_server("https://remote.example.org").unwrap(), "wss://remote.example.org");
+        assert_eq!(normalize_server(" https://remote.example.org/ ").unwrap(), "wss://remote.example.org");
+        assert_eq!(normalize_server("HTTPS://remote.example.org:8443/remvia").unwrap(), "wss://remote.example.org:8443/remvia");
+        assert_eq!(normalize_server("http://10.0.0.2:8080").unwrap(), "ws://10.0.0.2:8080");
+        assert_eq!(normalize_server("wss://remote.example.org").unwrap(), "wss://remote.example.org");
+        assert_eq!(normalize_server("ws://127.0.0.1:8080").unwrap(), "ws://127.0.0.1:8080");
+    }
+
+    #[test]
+    fn server_ohne_schema_und_mit_pfad() {
+        assert_eq!(normalize_server("remote.example.org").unwrap(), "wss://remote.example.org");
+        assert_eq!(normalize_server("https://remote.example.org/ws/agent").unwrap(), "wss://remote.example.org");
+        assert_eq!(normalize_server("wss://remote.example.org/ws/viewer/").unwrap(), "wss://remote.example.org");
+    }
+
+    #[test]
+    fn server_ungueltig() {
+        for bad in ["", "   ", "https://", "ftp://x", "https:///pfad", "https://a b"] {
+            assert!(normalize_server(bad).is_err(), "{bad:?} sollte abgelehnt werden");
+        }
+    }
+
+    #[test]
+    fn server_anzeige() {
+        assert_eq!(server_display("wss://remote.example.org"), "https://remote.example.org");
+        assert_eq!(server_display("ws://127.0.0.1:8080"), "http://127.0.0.1:8080");
+    }
+}

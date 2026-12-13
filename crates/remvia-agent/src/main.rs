@@ -57,6 +57,9 @@ enum Cmd {
         /// Direktverbindungen im LAN annehmen (ohne Server).
         #[arg(long)]
         lan: Option<bool>,
+        /// Server-Adresse, z. B. https://remote.example.org.
+        #[arg(long)]
+        server: Option<String>,
     },
     /// Aktuelle Einstellungen anzeigen.
     Status,
@@ -64,8 +67,9 @@ enum Cmd {
 
 #[derive(clap::Args, Debug)]
 struct Args {
-    /// Adresse des Signaling-Servers (ws:// oder wss://). Wird gespeichert
-    /// und lässt sich danach im Hauptfenster ändern.
+    /// Adresse des Servers, wie im Browser (z. B. https://remote.example.org;
+    /// wss:// und ws:// gehen auch). Wird gespeichert und lässt sich danach
+    /// im Hauptfenster ändern.
     #[arg(long)]
     server: Option<String>,
 
@@ -177,7 +181,16 @@ fn manage(cmd: Cmd, cfg: &mut config::AgentConfig) -> Result<()> {
             cfg.save()?;
             println!("Dauerhaftes Kennwort entfernt.");
         }
-        Cmd::Configure { confirm, clipboard, files, upload_dir, lan } => {
+        Cmd::Configure { confirm, clipboard, files, upload_dir, lan, server } => {
+            let server_changed = match server {
+                Some(s) => {
+                    let s = service::normalize_server(&s)?;
+                    let changed = cfg.server.as_deref() != Some(s.as_str());
+                    cfg.server = Some(s);
+                    changed
+                }
+                None => false,
+            };
             if let Some(v) = lan {
                 cfg.lan_enabled = v;
             }
@@ -195,6 +208,9 @@ fn manage(cmd: Cmd, cfg: &mut config::AgentConfig) -> Result<()> {
             }
             cfg.save()?;
             print_status(cfg);
+            if server_changed {
+                println!("Ein laufender Agent übernimmt den neuen Server erst nach einem Neustart.");
+            }
         }
         Cmd::Status => print_status(cfg),
     }
@@ -210,7 +226,7 @@ fn print_status(cfg: &config::AgentConfig) {
     println!("Dateiübertragung:     {}", yn(cfg.allow_files));
     println!("Upload-Ordner:        {}", cfg.upload_dir().display());
     println!("LAN-Zugriff:          {}", yn(cfg.lan_enabled));
-    println!("Server:               {}", cfg.server.as_deref().unwrap_or(DEFAULT_SERVER));
+    println!("Server:               {}", service::server_display(cfg.server.as_deref().unwrap_or(DEFAULT_SERVER)));
     if let Ok(p) = config::config_path() {
         println!("Konfiguration:        {}", p.display());
     }

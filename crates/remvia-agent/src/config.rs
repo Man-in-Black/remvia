@@ -62,7 +62,8 @@ pub struct AgentConfig {
     /// Server ausweist. Wird beim ersten Start erzeugt.
     #[serde(default)]
     pub identity_key: String,
-    /// Server-Adresse (ws:// oder wss://), im Hauptfenster änderbar.
+    /// Server-Adresse (gespeichert als ws:// bzw. wss://; https:// wird beim
+    /// Verbinden ebenfalls angenommen), im Hauptfenster änderbar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
     /// Direktverbindungen im lokalen Netz annehmen (ohne Server).

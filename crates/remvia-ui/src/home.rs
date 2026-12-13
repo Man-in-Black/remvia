@@ -537,7 +537,8 @@ impl Home {
             return;
         };
         if !self.form_loaded {
-            self.server = c.server.clone();
+            // Gespeichert ist wss://…; angezeigt wie im Browser (https://…).
+            self.server = store::http_base(&c.server);
             self.upload_dir = c.upload_dir.clone();
             self.form_loaded = true;
         }
