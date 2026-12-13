@@ -252,6 +252,7 @@ pub fn start(opts: StartOptions) {
                         show_window: true,
                         hostname: Some(opts.device_name),
                         raise: None,
+                        force_show: false,
                     };
                     if let Err(e) = crate::service::run_service(cfg, service).await {
                         warn!("Agent beendet: {e:#}");

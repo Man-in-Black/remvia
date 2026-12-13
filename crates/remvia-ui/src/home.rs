@@ -10,7 +10,7 @@ use std::{
 };
 
 use eframe::egui;
-use remvia_proto::{UiConfig, UiLine as Line};
+use remvia_proto::{UiConfig, UiLine as Line, UpdateInfo};
 use serde_json::{json, Value};
 
 use crate::{
@@ -18,6 +18,7 @@ use crate::{
     http,
     store::{self, format_id, Store},
     theme,
+    update::{self, Done},
 };
 
 #[derive(Default)]
@@ -26,6 +27,46 @@ struct FromAgent {
     online: bool,
     config: Option<UiConfig>,
     result: Option<(bool, String, Instant)>,
+    /// Neue Version (vom Agent gemeldet).
+    update: Option<UpdateInfo>,
+}
+
+/// Fortschritt des Self-Updates.
+#[derive(Clone, PartialEq)]
+enum Updating {
+    Idle,
+    /// Download (0…1).
+    Download(f32),
+    Installing,
+    /// Fertig; Remvia startet neu bzw. der Installer übernimmt.
+    Restarting,
+    Failed(String),
+}
+
+/// Optionen einzeln ändern, der Rest bleibt `None`.
+#[derive(Default)]
+struct Opt {
+    confirm: Option<bool>,
+    clipboard: Option<bool>,
+    files: Option<bool>,
+    upload_dir: Option<String>,
+    lan: Option<bool>,
+    close_to_tray: Option<bool>,
+    start_minimized: Option<bool>,
+    auto_update: Option<bool>,
+}
+
+fn set_options(o: Opt) {
+    emit(&Line::SetOptions {
+        confirm: o.confirm,
+        clipboard: o.clipboard,
+        files: o.files,
+        upload_dir: o.upload_dir,
+        lan: o.lan,
+        close_to_tray: o.close_to_tray,
+        start_minimized: o.start_minimized,
+        auto_update: o.auto_update,
+    });
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -42,6 +83,7 @@ enum Bg {
     LoggedIn { token: String, username: String },
     Book(Value),
     Lan(Vec<(remvia_proto::DiscoveryReply, std::net::IpAddr)>),
+    Updated(Result<Done, String>),
     Error(String),
 }
 
@@ -71,6 +113,7 @@ pub fn run(id: String) -> i32 {
                             Line::Status { online } => s.online = online,
                             Line::Config(c) => s.config = Some(c),
                             Line::Result { ok, message } => s.result = Some((ok, message, Instant::now())),
+                            Line::Update(info) => s.update = Some(info),
                             Line::Raise => {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -119,6 +162,7 @@ pub fn run(id: String) -> i32 {
                 lan: None,
                 lan_busy: false,
                 copied_at: None,
+                updating: Arc::new(Mutex::new(Updating::Idle)),
             }))
         }),
     );
@@ -158,6 +202,7 @@ struct Home {
     lan: Option<Vec<(remvia_proto::DiscoveryReply, std::net::IpAddr)>>,
     lan_busy: bool,
     copied_at: Option<Instant>,
+    updating: Arc<Mutex<Updating>>,
 }
 
 impl Home {
@@ -253,12 +298,95 @@ impl Home {
                     self.lan_busy = false;
                     self.lan = Some(list);
                 }
+                Bg::Updated(res) => {
+                    let next = match res {
+                        Ok(Done::Restart) => {
+                            // Agent startet mit den neuen Dateien neu und
+                            // öffnet dabei ein neues Hauptfenster.
+                            emit(&Line::Restart);
+                            Updating::Restarting
+                        }
+                        Ok(Done::InstallerRunning) => Updating::Restarting,
+                        Err(e) => Updating::Failed(e),
+                    };
+                    *self.updating.lock().unwrap() = next;
+                }
                 Bg::Error(e) => {
                     self.login = None;
                     self.error = Some(e);
                 }
             }
         }
+    }
+
+    fn start_update(&mut self, info: UpdateInfo) {
+        *self.updating.lock().unwrap() = Updating::Download(0.0);
+        let state = self.updating.clone();
+        let ctx = self.ctx.clone();
+        self.spawn_bg(move || {
+            let progress = |f: f32| {
+                let mut s = state.lock().unwrap();
+                *s = if f >= 1.0 { Updating::Installing } else { Updating::Download(f) };
+                ctx.request_repaint();
+            };
+            Bg::Updated(update::install(&info, &progress))
+        });
+    }
+
+    /// Hinweis auf eine neue Version, oben auf jeder Seite.
+    fn update_banner(&mut self, ui: &mut egui::Ui) {
+        let Some(info) = self.state.lock().unwrap().update.clone() else { return };
+        let state = self.updating.lock().unwrap().clone();
+        let p = theme::pal(ui);
+        theme::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(theme::strong(format!("Remvia {} ist verfügbar", info.version)));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    theme::pill(ui, p.accent, "Update", false);
+                });
+            });
+            ui.label(theme::hint(ui, format!("Installiert ist Version {}.", update::VERSION)));
+            ui.add_space(4.0);
+            match &state {
+                Updating::Download(f) => {
+                    ui.add(egui::ProgressBar::new(*f).text(format!("Wird heruntergeladen … {:.0} %", f * 100.0)));
+                }
+                Updating::Installing => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Wird installiert …");
+                    });
+                }
+                Updating::Restarting => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Remvia wird neu gestartet …");
+                    });
+                }
+                Updating::Idle | Updating::Failed(_) => {
+                    if let Updating::Failed(e) = &state {
+                        ui.label(egui::RichText::new(e).color(p.danger));
+                    }
+                    ui.horizontal(|ui| {
+                        if info.asset.is_some() {
+                            let label = if matches!(state, Updating::Failed(_)) { "Erneut versuchen" } else { "Jetzt aktualisieren" };
+                            if theme::button(ui, label, theme::Kind::Primary).clicked() {
+                                self.start_update(info.clone());
+                            }
+                        }
+                        if !info.notes_url.is_empty() && theme::button(ui, "Versionshinweise", theme::Kind::Secondary).clicked() {
+                            store::open_external(&info.notes_url);
+                        }
+                    });
+                    if info.asset.is_none() {
+                        ui.label(theme::hint(ui, "Diese Installation lässt sich nicht automatisch aktualisieren – bitte das passende Paket von der Release-Seite installieren."));
+                    } else if cfg!(target_os = "linux") && update::install_kind() == update::Install::Deb {
+                        ui.label(theme::hint(ui, "Zum Installieren werden Administratorrechte abgefragt."));
+                    }
+                }
+            }
+        });
+        ui.add_space(10.0);
     }
 
     fn header(&self, ui: &mut egui::Ui) {
@@ -546,31 +674,65 @@ impl Home {
             theme::section(ui, "Zugriff auf dieses Gerät");
             let mut confirm = c.confirm;
             if theme::setting(ui, &mut confirm, "Bestätigung am Gerät", "Techniker können ohne Kennwort anfragen, Sie lassen den Zugriff zu.") {
-                emit(&Line::SetOptions { confirm: Some(confirm), clipboard: None, files: None, upload_dir: None, lan: None });
+                set_options(Opt { confirm: Some(confirm), ..Default::default() });
             }
             theme::divider(ui);
             let mut clip = c.clipboard;
             if theme::setting(ui, &mut clip, "Zwischenablage", "Text zwischen beiden Geräten abgleichen.") {
-                emit(&Line::SetOptions { confirm: None, clipboard: Some(clip), files: None, upload_dir: None, lan: None });
+                set_options(Opt { clipboard: Some(clip), ..Default::default() });
             }
             theme::divider(ui);
             let mut files = c.files;
             if theme::setting(ui, &mut files, "Dateiübertragung", "Techniker dürfen Dateien senden und abrufen.") {
-                emit(&Line::SetOptions { confirm: None, clipboard: None, files: Some(files), upload_dir: None, lan: None });
+                set_options(Opt { files: Some(files), ..Default::default() });
             }
             theme::divider(ui);
             let mut lan = c.lan;
             if theme::setting(ui, &mut lan, "Direktverbindungen im lokalen Netz", "Andere Remvia-Clients im LAN können sich ohne Server verbinden (Anmeldung wie gewohnt).") {
-                emit(&Line::SetOptions { confirm: None, clipboard: None, files: None, upload_dir: None, lan: Some(lan) });
+                set_options(Opt { lan: Some(lan), ..Default::default() });
             }
             theme::divider(ui);
             ui.label(theme::strong("Upload-Ordner"));
             ui.horizontal(|ui| {
                 ui.add(theme::input(&mut self.upload_dir).desired_width(ui.available_width() - 132.0));
                 if theme::button(ui, "Übernehmen", theme::Kind::Secondary).clicked() {
-                    emit(&Line::SetOptions { confirm: None, clipboard: None, files: None, upload_dir: Some(self.upload_dir.clone()), lan: None });
+                    set_options(Opt { upload_dir: Some(self.upload_dir.clone()), ..Default::default() });
                 }
             });
+        });
+
+        ui.add_space(10.0);
+        theme::card(ui, |ui| {
+            theme::section(ui, "Programm");
+            let mut tray = c.close_to_tray;
+            if theme::setting(ui, &mut tray, "Beim Schließen in den Infobereich minimieren", "Das Fenster (X) schließt nur die Ansicht; Remvia bleibt für Techniker erreichbar. Öffnen und Beenden über das Symbol im Infobereich.") {
+                set_options(Opt { close_to_tray: Some(tray), ..Default::default() });
+            }
+            theme::divider(ui);
+            let mut min = c.start_minimized;
+            if theme::setting(ui, &mut min, "Minimiert starten", "Beim Start (z. B. bei der Anmeldung) nur das Symbol im Infobereich anzeigen.") {
+                set_options(Opt { start_minimized: Some(min), ..Default::default() });
+            }
+            theme::divider(ui);
+            let mut auto = c.auto_update;
+            if theme::setting(ui, &mut auto, "Automatisch nach Updates suchen", "Prüft regelmäßig die Releases auf GitHub und zeigt neue Versionen hier an.") {
+                set_options(Opt { auto_update: Some(auto), ..Default::default() });
+            }
+            theme::divider(ui);
+            ui.horizontal(|ui| {
+                ui.label(theme::muted(ui, format!("Version {}", update::VERSION)));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::button(ui, "Beenden", theme::Kind::DangerSoft).on_hover_text("Remvia ganz beenden – danach ist dieses Gerät nicht mehr erreichbar").clicked() {
+                        emit(&Line::Quit);
+                    }
+                    if theme::button(ui, "Nach Updates suchen", theme::Kind::Secondary).clicked() {
+                        emit(&Line::CheckUpdate);
+                    }
+                });
+            });
+            if c.close_to_tray && cfg!(target_os = "linux") {
+                ui.label(theme::hint(ui, "Ohne Infobereich (z. B. GNOME ohne AppIndicator-Erweiterung) läuft Remvia unsichtbar weiter – ein erneuter Start öffnet das Fenster wieder."));
+            }
         });
 
         ui.add_space(10.0);
@@ -712,6 +874,7 @@ impl eframe::App for Home {
             .frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 18, right: 18, top: 6, bottom: 0 }))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    self.update_banner(ui);
                     match self.tab {
                         Tab::Device => self.tab_device(ui),
                         Tab::Connect => self.tab_connect(ui),

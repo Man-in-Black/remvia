@@ -843,7 +843,7 @@ impl Actor {
                 self.end("Am Gerät beendet").await;
             }
             UiEvent::Closed => self.window = None,
-            UiEvent::NewOtp | UiEvent::Request(_) => {}
+            UiEvent::NewOtp | UiEvent::Request(_) | UiEvent::Show | UiEvent::Quit | UiEvent::CheckUpdate | UiEvent::Restart => {}
         }
     }
 

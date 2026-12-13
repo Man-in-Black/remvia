@@ -69,6 +69,16 @@ pub struct AgentConfig {
     /// Direktverbindungen im lokalen Netz annehmen (ohne Server).
     #[serde(default)]
     pub lan_enabled: bool,
+    /// Schließen (X) blendet das Hauptfenster nur aus; Remvia läuft im
+    /// Infobereich weiter.
+    #[serde(default = "yes")]
+    pub close_to_tray: bool,
+    /// Beim Start nur das Symbol im Infobereich anzeigen.
+    #[serde(default)]
+    pub start_minimized: bool,
+    /// Regelmäßig nach neuen Versionen suchen (GitHub-Releases).
+    #[serde(default = "yes")]
+    pub auto_update: bool,
 }
 
 impl AgentConfig {
@@ -139,6 +149,9 @@ pub fn load_or_create() -> Result<AgentConfig> {
         identity_key: new_identity_key(),
         server: None,
         lan_enabled: false,
+        close_to_tray: true,
+        start_minimized: false,
+        auto_update: true,
     };
     cfg.save()?;
     Ok(cfg)

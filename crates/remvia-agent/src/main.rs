@@ -60,6 +60,15 @@ enum Cmd {
         /// Server-Adresse, z. B. https://remote.example.org.
         #[arg(long)]
         server: Option<String>,
+        /// Schließen des Hauptfensters minimiert in den Infobereich.
+        #[arg(long)]
+        close_to_tray: Option<bool>,
+        /// Beim Start nur das Symbol im Infobereich anzeigen.
+        #[arg(long)]
+        start_minimized: Option<bool>,
+        /// Regelmäßig nach neuen Versionen suchen.
+        #[arg(long)]
+        auto_update: Option<bool>,
     },
     /// Aktuelle Einstellungen anzeigen.
     Status,
@@ -123,8 +132,19 @@ async fn main() -> Result<()> {
     if let Some(cmd) = cli.cmd {
         return manage(cmd, &mut cfg);
     }
+    // Neustart nach einem Update: Der alte Agent beendet sich gerade, seine
+    // Sperre kann noch kurz bestehen.
+    let restarted = std::env::var_os(service::RESTART_ENV).is_some();
+    if restarted {
+        std::env::remove_var(service::RESTART_ENV);
+    }
     // Nur ein Agent pro Benutzer; ein weiterer Start holt dessen Fenster nach vorn.
-    let instance = match remvia_agent::instance::acquire(&cfg.device_id).await? {
+    let acquired = if restarted {
+        remvia_agent::instance::acquire_wait(&cfg.device_id, std::time::Duration::from_secs(15)).await?
+    } else {
+        remvia_agent::instance::acquire(&cfg.device_id).await?
+    };
+    let instance = match acquired {
         Some(i) => i,
         None => {
             tracing::info!("Remvia läuft bereits – dessen Hauptfenster wird angezeigt");
@@ -150,6 +170,7 @@ async fn main() -> Result<()> {
         show_window: !args.no_window && service::has_display(),
         hostname: None,
         raise: Some(instance.raise.clone()),
+        force_show: restarted,
     };
     let res = service::run_service(cfg, opts).await;
     drop(instance);
@@ -181,7 +202,7 @@ fn manage(cmd: Cmd, cfg: &mut config::AgentConfig) -> Result<()> {
             cfg.save()?;
             println!("Dauerhaftes Kennwort entfernt.");
         }
-        Cmd::Configure { confirm, clipboard, files, upload_dir, lan, server } => {
+        Cmd::Configure { confirm, clipboard, files, upload_dir, lan, server, close_to_tray, start_minimized, auto_update } => {
             let server_changed = match server {
                 Some(s) => {
                     let s = service::normalize_server(&s)?;
@@ -206,6 +227,15 @@ fn manage(cmd: Cmd, cfg: &mut config::AgentConfig) -> Result<()> {
             if let Some(d) = upload_dir {
                 cfg.upload_dir = Some(d);
             }
+            if let Some(v) = close_to_tray {
+                cfg.close_to_tray = v;
+            }
+            if let Some(v) = start_minimized {
+                cfg.start_minimized = v;
+            }
+            if let Some(v) = auto_update {
+                cfg.auto_update = v;
+            }
             cfg.save()?;
             print_status(cfg);
             if server_changed {
@@ -226,6 +256,9 @@ fn print_status(cfg: &config::AgentConfig) {
     println!("Dateiübertragung:     {}", yn(cfg.allow_files));
     println!("Upload-Ordner:        {}", cfg.upload_dir().display());
     println!("LAN-Zugriff:          {}", yn(cfg.lan_enabled));
+    println!("In Infobereich:       {}", yn(cfg.close_to_tray));
+    println!("Minimiert starten:    {}", yn(cfg.start_minimized));
+    println!("Nach Updates suchen:  {}", yn(cfg.auto_update));
     println!("Server:               {}", service::server_display(cfg.server.as_deref().unwrap_or(DEFAULT_SERVER)));
     if let Ok(p) = config::config_path() {
         println!("Konfiguration:        {}", p.display());

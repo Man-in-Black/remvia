@@ -446,6 +446,14 @@ pub enum UiLine {
     Result { ok: bool, message: String },
     /// Fenster in den Vordergrund holen (Remvia wurde erneut gestartet).
     Raise,
+    /// Neue Version verfügbar (auch an das Symbol im Infobereich).
+    Update(UpdateInfo),
+
+    // Symbol im Infobereich → Agent
+    /// Hauptfenster öffnen.
+    Show,
+    /// Remvia ganz beenden.
+    Quit,
 
     // Hauptfenster: Fenster → Agent
     NewOtp,
@@ -461,7 +469,17 @@ pub enum UiLine {
         upload_dir: Option<String>,
         #[serde(default)]
         lan: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        close_to_tray: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_minimized: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_update: Option<bool>,
     },
+    /// Jetzt nach einer neuen Version suchen.
+    CheckUpdate,
+    /// Update ist installiert: Agent mit den neuen Programmdateien neu starten.
+    Restart,
     /// `None` = dauerhaftes Kennwort entfernen.
     SetPassword { password: Option<String> },
     SetServer { url: String },
@@ -482,6 +500,39 @@ pub struct UiConfig {
     pub lan: bool,
     /// Konto, dem das Gerät am Server zugeordnet ist.
     pub owner: Option<String>,
+    /// Schließen (X) blendet das Hauptfenster nur aus; Remvia läuft im
+    /// Infobereich weiter.
+    #[serde(default)]
+    pub close_to_tray: bool,
+    /// Beim Start nur das Symbol im Infobereich zeigen.
+    #[serde(default)]
+    pub start_minimized: bool,
+    /// Regelmäßig nach neuen Versionen suchen.
+    #[serde(default)]
+    pub auto_update: bool,
+}
+
+/// Neue Version aus den GitHub-Releases.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct UpdateInfo {
+    /// Ohne führendes „v“, z. B. `0.2.6`.
+    pub version: String,
+    /// Release-Seite (Versionshinweise, manueller Download).
+    pub notes_url: String,
+    /// Passendes Paket für diese Installation; `None` = nur manuell.
+    #[serde(default)]
+    pub asset: Option<UpdateAsset>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct UpdateAsset {
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub size: u64,
+    /// SHA-256 (hex), sofern GitHub ihn liefert.
+    #[serde(default)]
+    pub sha256: Option<String>,
 }
 
 #[cfg(test)]

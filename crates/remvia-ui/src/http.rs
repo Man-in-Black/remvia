@@ -5,10 +5,17 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+/// Zertifikate aus dem System (ureq nimmt sonst die – hier nicht
+/// eingebauten – webpki-roots und bricht bei https:// ab).
+pub fn tls() -> ureq::tls::TlsConfig {
+    ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build()
+}
+
 fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(15)))
+        .tls_config(tls())
         .build()
         .into()
 }

@@ -622,11 +622,16 @@ pub fn logo(ui: &mut Ui, size: f32) -> Response {
 /// Fenstersymbol (RGBA) aus derselben Geometrie, mit 4×4-Überabtastung.
 pub fn icon() -> egui::IconData {
     const N: usize = 128;
-    let s = N as f32 / 64.0;
-    let mut rgba = vec![0u8; N * N * 4];
+    egui::IconData { rgba: icon_rgba(N), width: N as u32, height: N as u32 }
+}
+
+/// Logo als RGBA-Bild mit `n`×`n` Pixeln (auch für den Infobereich).
+pub fn icon_rgba(n: usize) -> Vec<u8> {
+    let s = n as f32 / 64.0;
+    let mut rgba = vec![0u8; n * n * 4];
     let (top, bottom) = (hex(glyph::TOP), hex(glyph::BOTTOM));
-    for py in 0..N {
-        for px in 0..N {
+    for py in 0..n {
+        for px in 0..n {
             let (mut r, mut g, mut b, mut a) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
             for sy in 0..4 {
                 for sx in 0..4 {
@@ -642,7 +647,7 @@ pub fn icon() -> egui::IconData {
                     a += 1.0;
                 }
             }
-            let i = (py * N + px) * 4;
+            let i = (py * n + px) * 4;
             if a > 0.0 {
                 rgba[i] = (r / a) as u8;
                 rgba[i + 1] = (g / a) as u8;
@@ -651,7 +656,7 @@ pub fn icon() -> egui::IconData {
             }
         }
     }
-    egui::IconData { rgba, width: N as u32, height: N as u32 }
+    rgba
 }
 
 fn in_round_rect(x: f32, y: f32, [x0, y0, x1, y1]: [f32; 4], r: f32) -> bool {

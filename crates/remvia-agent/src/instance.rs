@@ -63,6 +63,31 @@ pub async fn acquire(device_id: &str) -> Result<Option<Primary>> {
     Ok(Some(Primary { _lock: lock, raise }))
 }
 
+/// Wie [`acquire`], wartet aber bis zu `timeout` auf die Sperre, ohne den
+/// laufenden Agent zu stören (Neustart nach einem Update).
+pub async fn acquire_wait(device_id: &str, timeout: Duration) -> Result<Option<Primary>> {
+    let lock_path = config::config_path()?
+        .parent()
+        .context("Konfigurationsverzeichnis unbekannt")?
+        .join("agent.lock");
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        let free = match File::options().create(true).truncate(false).write(true).open(&lock_path) {
+            Ok(f) => {
+                let ok = f.try_lock().is_ok();
+                drop(f);
+                ok
+            }
+            Err(_) => true,
+        };
+        if free {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    acquire(device_id).await
+}
+
 /// Eine Anfrage verarbeiten (eine Zeile).
 async fn handle<S: tokio::io::AsyncRead + Unpin>(stream: S, raise: &Notify) {
     let mut line = String::new();

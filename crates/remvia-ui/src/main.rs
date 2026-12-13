@@ -8,6 +8,8 @@
 //! - `remvia-ui session --viewer NAME` – Sitzungsfenster mit Chat.
 //! - `remvia-ui home --id 123456789` – Hauptfenster: dieses Gerät,
 //!   Verbinden, Adressbuch, Einstellungen.
+//! - `remvia-ui tray` – Symbol im Infobereich.
+//! - `remvia-ui check-update` – neueste Version auf GitHub prüfen.
 //!
 //! Und vom Hauptfenster:
 //!
@@ -19,6 +21,8 @@ mod home;
 mod http;
 mod store;
 mod theme;
+mod tray;
+mod update;
 mod view;
 
 use std::{io::BufRead, time::Duration};
@@ -54,6 +58,10 @@ enum Cmd {
         #[arg(long)]
         id: String,
     },
+    /// Symbol im Infobereich.
+    Tray,
+    /// Nach einer neuen Version suchen (JSON-Zeile auf stdout).
+    CheckUpdate,
     /// Mit einem anderen Gerät verbinden.
     View {
         /// Geräte-ID.
@@ -83,6 +91,8 @@ fn main() {
         Cmd::Confirm { viewer, code, timeout } => dialogs::run_confirm(viewer, code, Duration::from_secs(timeout)),
         Cmd::Session { viewer } => dialogs::run_session(viewer),
         Cmd::Home { id } => home::run(id),
+        Cmd::Tray => tray::run(),
+        Cmd::CheckUpdate => update::run_check(),
         Cmd::View { id, server, relay, password_stdin, title } => {
             let password = password_stdin.then(|| {
                 let mut line = String::new();

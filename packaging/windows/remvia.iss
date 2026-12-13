@@ -69,11 +69,18 @@ Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "
 
 [Run]
 Filename: "{app}\remvia-agent.exe"; Description: "{cm:LaunchProgram,Remvia}"; Flags: nowait postinstall skipifsilent
+; Self-Update aus Remvia (still, mit /restart=1): danach wieder starten.
+Filename: "{app}\remvia-agent.exe"; Flags: nowait runasoriginaluser; Check: RestartAfterUpdate
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /T /IM remvia-agent.exe /IM remvia-ui.exe"; Flags: runhidden; RunOnceId: "StopRemvia"
 
 [Code]
+function RestartAfterUpdate: Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:restart|0}') = '1');
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Code: Integer;

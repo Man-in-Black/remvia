@@ -32,6 +32,8 @@ pub struct Options {
     pub hostname: Option<String>,
     /// Löst aus, wenn Remvia erneut gestartet wurde: Hauptfenster nach vorn.
     pub raise: Option<Arc<Notify>>,
+    /// Hauptfenster auch bei „Minimiert starten“ zeigen (Neustart nach Update).
+    pub force_show: bool,
 }
 
 /// Läuft, bis der Prozess beendet wird.
@@ -72,7 +74,7 @@ pub async fn run_service(cfg: config::AgentConfig, opts: Options) -> Result<()> 
     // Nachrichten an den Server, die nicht zu einer Sitzung gehören (z. B. Zuordnung zum Konto).
     let (outbox_tx, mut outbox_rx) = mpsc::unbounded_channel::<AgentToServer>();
     if show_window {
-        spawn_home_window(access.clone(), online_rx, owner_rx, outbox_tx, opts.raise.clone());
+        spawn_desktop(access.clone(), online_rx, owner_rx, outbox_tx, opts.raise.clone(), opts.force_show);
     }
     lan::spawn(access.clone(), device.clone(), video);
 
@@ -219,85 +221,302 @@ fn ui_config(access: &Access, owner: Option<String>) -> remvia_proto::UiConfig {
         upload_dir: c.upload_dir().display().to_string(),
         lan: c.lan_enabled,
         owner,
+        close_to_tray: c.close_to_tray,
+        start_minimized: c.start_minimized,
+        auto_update: c.auto_update,
     }
 }
 
-/// Hauptfenster: Geräte-ID, Einmal-Kennwort, Status und Einstellungen.
-/// Schließen des Fensters beendet den Agent.
-fn spawn_home_window(
+/// Umgebungsvariable für den Neustart nach einem Update: Der neue Agent
+/// wartet auf die Sperre des alten und zeigt sein Hauptfenster.
+pub const RESTART_ENV: &str = "REMVIA_RESTARTED";
+
+/// Abstand der automatischen Update-Prüfungen.
+#[cfg(not(target_os = "android"))]
+const UPDATE_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+
+/// Ergebnis einer Update-Prüfung; `manual` = vom Benutzer angestoßen.
+type UpdateCheck = (bool, Result<Option<remvia_proto::UpdateInfo>>);
+
+/// Hauptfenster (Geräte-ID, Einmal-Kennwort, Status, Einstellungen), Symbol
+/// im Infobereich und Update-Prüfung.
+///
+/// Das Hauptfenster ist ein eigener Prozess. Mit „In den Infobereich
+/// minimieren“ beendet Schließen nur diesen Prozess; über das Symbol oder
+/// einen erneuten Start von Remvia öffnet es sich wieder. Ohne die Option
+/// beendet Schließen den Agent.
+fn spawn_desktop(
     access: Arc<Access>,
     mut online: watch::Receiver<bool>,
     mut owner: watch::Receiver<Option<String>>,
     outbox: mpsc::UnboundedSender<AgentToServer>,
     raise: Option<Arc<Notify>>,
+    force_show: bool,
 ) {
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (home_tx, mut home_rx) = mpsc::unbounded_channel();
+    let (tray_tx, mut tray_rx) = mpsc::unbounded_channel();
+    let (upd_tx, mut upd_rx) = mpsc::unbounded_channel::<UpdateCheck>();
     let device_id = access.config().device_id;
-    let mut window = match ui::Window::home(&device_id, tx) {
-        Ok(w) => w,
+
+    #[cfg(not(target_os = "android"))]
+    let mut tray = match ui::Window::tray(tray_tx) {
+        Ok(t) => Some(t),
         Err(e) => {
-            warn!("Hauptfenster nicht verfügbar: {e:#}");
-            return;
+            warn!("Symbol im Infobereich nicht verfügbar: {e:#}");
+            None
         }
     };
+    #[cfg(target_os = "android")]
+    let mut tray: Option<ui::Window> = {
+        drop((tray_tx, upd_tx.clone()));
+        None
+    };
+
+    // Ohne Symbol im Infobereich nie unsichtbar starten.
+    let hidden = !force_show && access.config().start_minimized && tray.is_some();
+    let mut home = if hidden {
+        info!("Minimiert gestartet – Remvia läuft im Infobereich");
+        None
+    } else {
+        open_home(&device_id, &home_tx)
+    };
+    if home.is_none() && tray.is_none() {
+        return;
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let access = access.clone();
+        let upd_tx = upd_tx.clone();
+        tokio::spawn(async move {
+            // Nicht gleich beim Anmelden: erst Netz und Server abwarten.
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            loop {
+                if access.config().auto_update {
+                    let res = ui::check_update().await;
+                    if upd_tx.send((false, res)).is_err() {
+                        return;
+                    }
+                }
+                tokio::time::sleep(UPDATE_INTERVAL).await;
+            }
+        });
+    }
+
     let mut otp = access.subscribe_otp();
     let mut cfg = access.subscribe_config();
     tokio::spawn(async move {
-        let first = otp.borrow_and_update().clone();
-        if let Some(p) = first {
-            window.set_otp(&p).await;
+        let mut update: Option<remvia_proto::UpdateInfo> = None;
+        if let Some(w) = home.as_mut() {
+            init_home(w, &access, &otp, &owner, &online, update.as_ref()).await;
         }
-        let o = owner.borrow().clone();
-        window.set_config(ui_config(&access, o)).await;
         loop {
             tokio::select! {
                 Ok(()) = otp.changed() => {
                     let current = otp.borrow_and_update().clone();
-                    if let Some(p) = current {
-                        window.set_otp(&p).await;
+                    if let (Some(p), Some(w)) = (current, home.as_mut()) {
+                        w.set_otp(&p).await;
                     }
                 }
                 Ok(()) = online.changed() => {
                     let on = *online.borrow_and_update();
-                    window.set_online(on).await;
+                    if let Some(w) = home.as_mut() {
+                        w.set_online(on).await;
+                    }
+                    if let Some(t) = tray.as_mut() {
+                        t.set_online(on).await;
+                    }
                 }
                 Ok(()) = cfg.changed() => {
                     cfg.borrow_and_update();
-                    let o = owner.borrow().clone();
-                    window.set_config(ui_config(&access, o)).await;
+                    if let Some(w) = home.as_mut() {
+                        let o = owner.borrow().clone();
+                        w.set_config(ui_config(&access, o)).await;
+                    }
                 }
                 Ok(()) = owner.changed() => {
                     let o = owner.borrow_and_update().clone();
-                    window.set_config(ui_config(&access, o)).await;
+                    if let Some(w) = home.as_mut() {
+                        w.set_config(ui_config(&access, o)).await;
+                    }
                 }
                 _ = async { raise.as_ref().unwrap().notified().await }, if raise.is_some() => {
-                    window.raise().await;
+                    show_home(&mut home, &device_id, &home_tx, &access, &otp, &owner, &online, update.as_ref()).await;
                 }
-                ev = rx.recv() => match ev {
+                Some((manual, res)) = upd_rx.recv() => {
+                    let msg = match res {
+                        Ok(Some(info)) => {
+                            let text = format!("Remvia {} ist verfügbar.", info.version);
+                            if update.as_ref() != Some(&info) {
+                                info!("Update verfügbar: {}", info.version);
+                                if let Some(w) = home.as_mut() {
+                                    w.set_update(&info).await;
+                                }
+                                if let Some(t) = tray.as_mut() {
+                                    t.set_update(&info).await;
+                                }
+                                update = Some(info);
+                            }
+                            (true, text)
+                        }
+                        Ok(None) => (true, format!("Remvia {} ist aktuell.", env!("CARGO_PKG_VERSION"))),
+                        Err(e) => {
+                            warn!("Update-Prüfung: {e:#}");
+                            (false, format!("Update-Prüfung fehlgeschlagen: {e:#}"))
+                        }
+                    };
+                    if manual {
+                        if let Some(w) = home.as_mut() {
+                            w.result(msg.0, msg.1).await;
+                        }
+                    }
+                }
+                ev = tray_rx.recv(), if tray.is_some() => match ev {
+                    Some(ui::UiEvent::Show) => {
+                        show_home(&mut home, &device_id, &home_tx, &access, &otp, &owner, &online, update.as_ref()).await;
+                    }
+                    Some(ui::UiEvent::Quit) => quit(),
+                    Some(ui::UiEvent::Closed) | None => {
+                        warn!("Symbol im Infobereich beendet");
+                        if let Some(t) = tray.take() {
+                            t.close().await;
+                        }
+                    }
+                    Some(_) => {}
+                },
+                ev = home_rx.recv() => match ev {
                     Some(ui::UiEvent::NewOtp) => access.rotate_otp(),
                     Some(ui::UiEvent::Request(req)) => {
+                        let Some(w) = home.as_mut() else { continue };
                         let (ok, msg) = match handle_ui_request(&access, &outbox, req).await {
                             Ok(Some(m)) => (true, m),
                             Ok(None) => continue,
                             Err(e) => (false, format!("{e:#}")),
                         };
-                        window.result(ok, msg).await;
+                        w.result(ok, msg).await;
                         let o = owner.borrow().clone();
-                        window.set_config(ui_config(&access, o)).await;
+                        w.set_config(ui_config(&access, o)).await;
                     }
+                    Some(ui::UiEvent::CheckUpdate) => {
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            let upd_tx = upd_tx.clone();
+                            tokio::spawn(async move {
+                                let _ = upd_tx.send((true, ui::check_update().await));
+                            });
+                        }
+                    }
+                    Some(ui::UiEvent::Restart) => restart(),
+                    Some(ui::UiEvent::Quit) => quit(),
                     Some(ui::UiEvent::Closed) | None => {
                         if cfg!(target_os = "android") {
-                            // Die App öffnet die Oberfläche bei Bedarf neu.
-                            return;
+                            // Die App hat ihr Fenster selbst geschlossen und
+                            // öffnet die Oberfläche bei Bedarf neu.
+                            home = None;
+                            continue;
                         }
-                        info!("Hauptfenster geschlossen – Agent wird beendet");
-                        std::process::exit(0);
+                        if let Some(w) = home.take() {
+                            w.close().await;
+                        }
+                        if access.config().close_to_tray {
+                            info!("Hauptfenster geschlossen – Remvia läuft im Hintergrund weiter");
+                        } else {
+                            info!("Hauptfenster geschlossen – Agent wird beendet");
+                            std::process::exit(0);
+                        }
                     }
                     Some(_) => {}
                 },
             }
         }
     });
+}
+
+fn open_home(device_id: &str, events: &mpsc::UnboundedSender<ui::UiEvent>) -> Option<ui::Window> {
+    match ui::Window::home(device_id, events.clone()) {
+        Ok(w) => Some(w),
+        Err(e) => {
+            warn!("Hauptfenster nicht verfügbar: {e:#}");
+            None
+        }
+    }
+}
+
+/// Aktuellen Stand an ein (neu geöffnetes) Hauptfenster schicken.
+async fn init_home(
+    w: &mut ui::Window,
+    access: &Access,
+    otp: &watch::Receiver<Option<String>>,
+    owner: &watch::Receiver<Option<String>>,
+    online: &watch::Receiver<bool>,
+    update: Option<&remvia_proto::UpdateInfo>,
+) {
+    let current = otp.borrow().clone();
+    if let Some(p) = current {
+        w.set_otp(&p).await;
+    }
+    let on = *online.borrow();
+    w.set_online(on).await;
+    let o = owner.borrow().clone();
+    w.set_config(ui_config(access, o)).await;
+    if let Some(info) = update {
+        w.set_update(info).await;
+    }
+}
+
+/// Hauptfenster nach vorn holen bzw. wieder öffnen.
+#[allow(clippy::too_many_arguments)]
+async fn show_home(
+    home: &mut Option<ui::Window>,
+    device_id: &str,
+    events: &mpsc::UnboundedSender<ui::UiEvent>,
+    access: &Access,
+    otp: &watch::Receiver<Option<String>>,
+    owner: &watch::Receiver<Option<String>>,
+    online: &watch::Receiver<bool>,
+    update: Option<&remvia_proto::UpdateInfo>,
+) {
+    if let Some(w) = home.as_mut() {
+        w.raise().await;
+        return;
+    }
+    *home = open_home(device_id, events);
+    if let Some(w) = home.as_mut() {
+        init_home(w, access, otp, owner, online, update).await;
+    }
+}
+
+fn quit() -> ! {
+    info!("Remvia wird beendet");
+    std::process::exit(0);
+}
+
+/// Startet den Agent mit den (durch das Update ersetzten) Programmdateien
+/// neu: gleiche Argumente, der neue Prozess wartet auf unsere Sperre.
+fn restart() -> ! {
+    let exe = std::env::current_exe().map(|p| {
+        // Linux: ersetzte Datei → „/pfad/remvia-agent (deleted)“.
+        let s = p.to_string_lossy();
+        match s.strip_suffix(" (deleted)") {
+            Some(clean) => PathBuf::from(clean),
+            None => p,
+        }
+    });
+    match exe {
+        Ok(exe) => {
+            info!("Neustart nach Update: {}", exe.display());
+            let res = std::process::Command::new(&exe)
+                .args(std::env::args_os().skip(1))
+                .env(RESTART_ENV, "1")
+                .stdin(std::process::Stdio::null())
+                .spawn();
+            if let Err(e) = res {
+                error!("Neustart fehlgeschlagen: {e}");
+            }
+        }
+        Err(e) => error!("Programmpfad unbekannt: {e}"),
+    }
+    std::process::exit(0);
 }
 
 /// Änderung aus dem Hauptfenster; `Ok(Some(text))` = Erfolgsmeldung.
@@ -309,7 +528,7 @@ async fn handle_ui_request(
     use remvia_proto::UiLine;
     Ok(Some(match req {
         UiLine::GetConfig => return Ok(None),
-        UiLine::SetOptions { confirm, clipboard, files, upload_dir, lan } => {
+        UiLine::SetOptions { confirm, clipboard, files, upload_dir, lan, close_to_tray, start_minimized, auto_update } => {
             let upload_dir = match upload_dir.map(|d| d.trim().to_string()) {
                 Some(d) if d.is_empty() => Some(None),
                 Some(d) => {
@@ -336,6 +555,15 @@ async fn handle_ui_request(
                 }
                 if let Some(v) = lan {
                     c.lan_enabled = v;
+                }
+                if let Some(v) = close_to_tray {
+                    c.close_to_tray = v;
+                }
+                if let Some(v) = start_minimized {
+                    c.start_minimized = v;
+                }
+                if let Some(v) = auto_update {
+                    c.auto_update = v;
                 }
             })?;
             "Einstellungen gespeichert".into()

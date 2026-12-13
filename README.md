@@ -144,8 +144,22 @@ Beim ersten Start schreibt der Server einen Einrichtungslink ins Log
 
 Das öffnet das Hauptfenster. Die Server-Adresse wird gespeichert und lässt sich
 dort ändern. Ohne grafische Sitzung oder mit `--no-window` gibt es kein
-Hauptfenster und kein Einmal-Kennwort. Schließen des Hauptfensters beendet den
-Agent.
+Hauptfenster und kein Einmal-Kennwort.
+
+Remvia legt ein Symbol im Infobereich an (Linux: StatusNotifierItem, z. B.
+KDE oder GNOME mit AppIndicator-Erweiterung). Schließen des Hauptfensters (X)
+minimiert dorthin; Remvia bleibt erreichbar. Öffnen per Klick auf das Symbol,
+ganz beenden über dessen Menü oder **Einstellungen → Programm → Beenden**.
+Dort lässt sich das abschalten (dann beendet Schließen den Agent) und
+„Minimiert starten“ für den Autostart einschalten.
+
+Remvia sucht regelmäßig im neuesten GitHub-Release nach einer neuen Version
+und zeigt sie im Hauptfenster und am Symbol an. „Jetzt aktualisieren“ lädt das
+passende Paket, prüft dessen SHA-256 und installiert es: unter Windows über den
+Installer (still), unter Linux als `.deb` (fragt per `pkexec` nach
+Administratorrechten) bzw. durch Ersetzen der Dateien bei der `tar.gz`-
+Installation, unter macOS durch Austausch von `Remvia.app`. Danach startet
+Remvia neu.
 
 Pro Benutzer läuft nur ein Agent. Ein weiterer Start, etwa über das Startmenü,
 während der Agent aus dem Autostart schon läuft, holt dessen Hauptfenster nach
@@ -165,6 +179,7 @@ Ohne Fenster lassen sich die Einstellungen auch per Kommandozeile ändern:
 remvia-agent status
 remvia-agent set-password
 remvia-agent configure --confirm false --clipboard true --files true --lan true
+remvia-agent configure --close-to-tray true --start-minimized false --auto-update true
 ```
 
 Unter Linux fragt der Desktop beim ersten Mal nach Bildschirmfreigabe und

@@ -7,7 +7,7 @@
 use std::{path::PathBuf, process::Stdio, time::Duration};
 
 use anyhow::{bail, Context, Result};
-use remvia_proto::{UiConfig, UiLine as Line};
+use remvia_proto::{UiConfig, UiLine as Line, UpdateInfo};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, Command},
@@ -26,6 +26,14 @@ pub enum UiEvent {
     NewOtp,
     /// Hauptfenster: Einstellungen abfragen/ändern.
     Request(Line),
+    /// Infobereich: Hauptfenster öffnen.
+    Show,
+    /// Infobereich/Hauptfenster: Remvia beenden.
+    Quit,
+    /// Hauptfenster: jetzt nach Updates suchen.
+    CheckUpdate,
+    /// Hauptfenster: Update installiert, Agent neu starten.
+    Restart,
     /// Fenster wurde geschlossen.
     Closed,
 }
@@ -62,6 +70,10 @@ pub(crate) fn parse_event(line: &str) -> Option<UiEvent> {
         Ok(Line::Chat { text }) => Some(UiEvent::Chat(text)),
         Ok(Line::End) => Some(UiEvent::EndSession),
         Ok(Line::NewOtp) => Some(UiEvent::NewOtp),
+        Ok(Line::Show) => Some(UiEvent::Show),
+        Ok(Line::Quit) => Some(UiEvent::Quit),
+        Ok(Line::CheckUpdate) => Some(UiEvent::CheckUpdate),
+        Ok(Line::Restart) => Some(UiEvent::Restart),
         Ok(l @ (Line::GetConfig
         | Line::SetOptions { .. }
         | Line::SetPassword { .. }
@@ -98,6 +110,30 @@ pub async fn confirm(viewer: &str, code: &str, timeout: Duration) -> Result<bool
         Some(1) => Ok(false),
         other => bail!("Bestätigungsdialog fehlgeschlagen (Exit-Code {other:?})"),
     }
+}
+
+/// Sucht über `remvia-ui check-update` nach einer neuen Version.
+/// `Ok(None)` = aktuell.
+#[cfg(not(target_os = "android"))]
+pub async fn check_update() -> Result<Option<UpdateInfo>> {
+    let out = tokio::time::timeout(
+        Duration::from_secs(60),
+        ui_command()?.arg("check-update").stdin(Stdio::null()).kill_on_drop(true).output(),
+    )
+    .await
+    .context("Update-Prüfung reagiert nicht")??;
+    let mut found = None;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        match serde_json::from_str::<Line>(line) {
+            Ok(Line::Update(info)) => found = Some(info),
+            Ok(Line::Result { ok: false, message }) => bail!("{message}"),
+            _ => {}
+        }
+    }
+    if !out.status.success() && found.is_none() {
+        bail!("Update-Prüfung fehlgeschlagen (Exit-Code {:?})", out.status.code());
+    }
+    Ok(found)
 }
 
 /// Ein laufendes Fenster (Sitzung oder ID-Fenster).
@@ -149,6 +185,16 @@ impl Window {
     /// Hauptfenster: ID, Einmal-Kennwort, Verbinden, Adressbuch, Einstellungen.
     pub fn home(device_id: &str, events: mpsc::UnboundedSender<UiEvent>) -> Result<Self> {
         Self::spawn(&["home", "--id", device_id], events)
+    }
+
+    /// Symbol im Infobereich (eigener Prozess mit Ereignisschleife).
+    #[cfg(not(target_os = "android"))]
+    pub fn tray(events: mpsc::UnboundedSender<UiEvent>) -> Result<Self> {
+        Self::spawn(&["tray"], events)
+    }
+
+    pub async fn set_update(&mut self, info: &UpdateInfo) {
+        self.send(&Line::Update(info.clone())).await;
     }
 
     async fn send(&mut self, line: &Line) {

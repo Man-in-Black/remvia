@@ -43,6 +43,8 @@
   - Bedienung: egui-Eingaben → `InputEvent`.
   - Funktionen: Toolbar wie im Web, Dateien direkt auf die Platte.
 - **`confirm`, `session`:** Dialoge auf dem Gerät.
+- **`tray`:** Symbol im Infobereich, eigener Prozess neben dem Agent (Linux: `ksni`, Windows/macOS: `tray-icon` mit winit-Ereignisschleife). Meldet „Öffnen“/„Beenden“ als `UiLine::Show`/`Quit`; der Agent öffnet das Hauptfenster bei Bedarf neu.
+- **`check-update`, Self-Update** (`update.rs`): fragt das neueste GitHub-Release ab und wählt das Paket zur Installationsart (Windows-Installer, `.deb`, `tar.gz`, DMG). Der Agent ruft `check-update` regelmäßig auf und schickt `UiLine::Update` an Hauptfenster und Symbol; installiert wird im Hauptfenster, danach `UiLine::Restart` (Agent startet sich mit `REMVIA_RESTARTED` neu und wartet auf die Sperre des alten Prozesses).
 - **Speicher:** `~/.config/remvia/client.json` mit API-Token, zuletzt verbundenen Geräten und gemerkten Schlüsseln.
 
 ### Android-App (`android/`, `crates/remvia-android`)
