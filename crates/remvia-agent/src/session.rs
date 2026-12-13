@@ -808,7 +808,11 @@ impl Actor {
                 }
             });
         }
-        self.open_window();
+        // Unbeaufsichtigter Zugriff (dauerhaftes Kennwort): kein Fenster beim
+        // Verbinden. Schreibt der Techniker im Chat, öffnet es sich trotzdem.
+        if opens_window_on_start(method) {
+            self.open_window();
+        }
     }
 
     fn open_window(&mut self) {
@@ -959,5 +963,23 @@ impl Actor {
 fn files_disabled() -> AgentControl {
     AgentControl::Error {
         message: "Dateiübertragung ist auf diesem Gerät deaktiviert".into(),
+    }
+}
+
+/// Ob nach der Anmeldung gleich das Sitzungsfenster aufgeht. Beim
+/// dauerhaften Kennwort (unbeaufsichtigter Zugriff) nicht.
+fn opens_window_on_start(method: Method) -> bool {
+    method != Method::Password
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_only_for_attended_access() {
+        assert!(!opens_window_on_start(Method::Password));
+        assert!(opens_window_on_start(Method::OneTime));
+        assert!(opens_window_on_start(Method::Confirmed));
     }
 }
