@@ -150,9 +150,14 @@ jobs:
         run: |
           curl -fsSL "https://github.com/webmproject/libvpx/archive/refs/tags/v${LIBVPX_VERSION}.tar.gz" | tar -xz
           scripts/build-libvpx.sh linux-x86_64 "libvpx-${LIBVPX_VERSION}" "$RUNNER_TEMP/vpx"
+      - name: libvpx einbinden
+        run: |
+          echo "VPX_LIB_DIR=$RUNNER_TEMP/vpx/lib" >> "$GITHUB_ENV"
+          echo "VPX_INCLUDE_DIR=$RUNNER_TEMP/vpx/include" >> "$GITHUB_ENV"
+          echo "VPX_VERSION=$LIBVPX_VERSION" >> "$GITHUB_ENV"
+          echo "VPX_STATIC=1" >> "$GITHUB_ENV"
       - name: Bauen
         run: |
-          export VPX_LIB_DIR="$RUNNER_TEMP/vpx/lib" VPX_INCLUDE_DIR="$RUNNER_TEMP/vpx/include" VPX_VERSION="$LIBVPX_VERSION" VPX_STATIC=1
           cargo build --release --locked -p remvia-agent -p remvia-ui
           # libvpx steckt im Programm, nicht als Abhängigkeit.
           ! ldd target/release/remvia-agent target/release/remvia-ui | grep libvpx
