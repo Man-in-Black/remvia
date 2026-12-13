@@ -444,6 +444,8 @@ pub enum UiLine {
     Config(UiConfig),
     /// Ergebnis einer Änderung.
     Result { ok: bool, message: String },
+    /// Fenster in den Vordergrund holen (Remvia wurde erneut gestartet).
+    Raise,
 
     // Hauptfenster: Fenster → Agent
     NewOtp,

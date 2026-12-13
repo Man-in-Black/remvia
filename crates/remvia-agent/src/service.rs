@@ -12,7 +12,7 @@ use futures_util::{SinkExt, StreamExt};
 use remvia_proto::{
     agent_proof_message, AgentToServer, DeviceInfo, Os, ServerToAgent, PROTOCOL_VERSION, RELAY_SESSION_ID_LEN,
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{error, info, warn};
 
@@ -30,6 +30,8 @@ pub struct Options {
     pub show_window: bool,
     /// Gerätename; ohne Angabe der Rechnername.
     pub hostname: Option<String>,
+    /// Löst aus, wenn Remvia erneut gestartet wurde: Hauptfenster nach vorn.
+    pub raise: Option<Arc<Notify>>,
 }
 
 /// Läuft, bis der Prozess beendet wird.
@@ -70,7 +72,7 @@ pub async fn run_service(cfg: config::AgentConfig, opts: Options) -> Result<()> 
     // Nachrichten an den Server, die nicht zu einer Sitzung gehören (z. B. Zuordnung zum Konto).
     let (outbox_tx, mut outbox_rx) = mpsc::unbounded_channel::<AgentToServer>();
     if show_window {
-        spawn_home_window(access.clone(), online_rx, owner_rx, outbox_tx);
+        spawn_home_window(access.clone(), online_rx, owner_rx, outbox_tx, opts.raise.clone());
     }
     lan::spawn(access.clone(), device.clone(), video);
 
@@ -199,6 +201,7 @@ fn spawn_home_window(
     mut online: watch::Receiver<bool>,
     mut owner: watch::Receiver<Option<String>>,
     outbox: mpsc::UnboundedSender<AgentToServer>,
+    raise: Option<Arc<Notify>>,
 ) {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let device_id = access.config().device_id;
@@ -238,6 +241,9 @@ fn spawn_home_window(
                 Ok(()) = owner.changed() => {
                     let o = owner.borrow_and_update().clone();
                     window.set_config(ui_config(&access, o)).await;
+                }
+                _ = async { raise.as_ref().unwrap().notified().await }, if raise.is_some() => {
+                    window.raise().await;
                 }
                 ev = rx.recv() => match ev {
                     Some(ui::UiEvent::NewOtp) => access.rotate_otp(),

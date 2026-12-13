@@ -71,6 +71,16 @@ pub fn run(id: String) -> i32 {
                             Line::Status { online } => s.online = online,
                             Line::Config(c) => s.config = Some(c),
                             Line::Result { ok, message } => s.result = Some((ok, message, Instant::now())),
+                            Line::Raise => {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                                // Wo das System Fokuswechsel verhindert (z. B. Wayland), wenigstens
+                                // in der Taskleiste melden.
+                                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                                    egui::UserAttentionType::Informational,
+                                ));
+                            }
                             _ => {}
                         }
                     }

@@ -16,7 +16,7 @@ mod windows;
 #[cfg(target_os = "macos")]
 pub use macos::{control_permission, monitors, prepare_process, Injector};
 #[cfg(target_os = "windows")]
-pub use windows::{attach_parent_console, control_permission, monitors, prepare_process, Injector};
+pub use windows::{allow_foreground, attach_parent_console, control_permission, monitors, prepare_process, Injector};
 
 /// Ein Bildschirm in globalen Desktop-Koordinaten (Windows: physische Pixel,
 /// macOS: Punkte). Mausbewegungen werden in diesem Raum ausgeführt.

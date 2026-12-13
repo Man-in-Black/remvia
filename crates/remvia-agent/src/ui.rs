@@ -170,6 +170,11 @@ impl Window {
         self.send(&Line::Config(config)).await;
     }
 
+    /// Fenster in den Vordergrund holen.
+    pub async fn raise(&mut self) {
+        self.send(&Line::Raise).await;
+    }
+
     pub async fn result(&mut self, ok: bool, message: impl Into<String>) {
         self.send(&Line::Result { ok, message: message.into() }).await;
     }

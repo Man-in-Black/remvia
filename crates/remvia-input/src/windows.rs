@@ -26,7 +26,7 @@ use windows::Win32::{
             MOUSE_EVENT_FLAGS, VIRTUAL_KEY, VK_PAUSE, VK_RETURN, VK_TAB,
         },
         WindowsAndMessaging::{
-            GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+            AllowSetForegroundWindow, GetSystemMetrics, ASFW_ANY, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
         },
     },
 };
@@ -56,6 +56,15 @@ pub fn prepare_process() {
 /// Ausgaben in die Konsole des Aufrufers schreiben, falls es eine gibt.
 pub fn attach_parent_console() -> bool {
     unsafe { AttachConsole(ATTACH_PARENT_PROCESS).is_ok() }
+}
+
+/// Erlaubt einem anderen Prozess, sein Fenster in den Vordergrund zu holen.
+/// Nur der Prozess im Vordergrund (z. B. gerade vom Benutzer gestartet) darf
+/// das weitergeben; sonst blinkt das Fenster nur in der Taskleiste.
+pub fn allow_foreground() {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
 }
 
 /// Unter Windows ist keine besondere Freigabe für Eingaben nötig.

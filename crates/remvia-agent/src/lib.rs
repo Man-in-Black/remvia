@@ -9,6 +9,8 @@ pub mod config;
 mod convert;
 mod encoder;
 mod files;
+#[cfg(not(target_os = "android"))]
+pub mod instance;
 #[cfg(target_os = "linux")]
 use remvia_input::keymap;
 mod lan;

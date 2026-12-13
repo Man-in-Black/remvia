@@ -146,6 +146,11 @@ dort ändern. Ohne grafische Sitzung oder mit `--no-window` gibt es kein
 Hauptfenster und kein Einmal-Kennwort. Schließen des Hauptfensters beendet den
 Agent.
 
+Pro Benutzer läuft nur ein Agent. Ein weiterer Start, etwa über das Startmenü,
+während der Agent aus dem Autostart schon läuft, holt dessen Hauptfenster nach
+vorn und beendet sich gleich wieder. Unterbefehle wie `status` sind davon
+ausgenommen.
+
 Für ein selbst signiertes Server-Zertifikat zusätzlich `--ca-cert ca.pem`.
 Weitere Optionen:
 

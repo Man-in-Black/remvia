@@ -119,6 +119,14 @@ async fn main() -> Result<()> {
     if let Some(cmd) = cli.cmd {
         return manage(cmd, &mut cfg);
     }
+    // Nur ein Agent pro Benutzer; ein weiterer Start holt dessen Fenster nach vorn.
+    let instance = match remvia_agent::instance::acquire(&cfg.device_id).await? {
+        Some(i) => i,
+        None => {
+            tracing::info!("Remvia läuft bereits – dessen Hauptfenster wird angezeigt");
+            return Ok(());
+        }
+    };
     let args = cli.run;
     let video = VideoSettings {
         source: if args.test_pattern {
@@ -137,8 +145,11 @@ async fn main() -> Result<()> {
         video,
         show_window: !args.no_window && service::has_display(),
         hostname: None,
+        raise: Some(instance.raise.clone()),
     };
-    service::run_service(cfg, opts).await
+    let res = service::run_service(cfg, opts).await;
+    drop(instance);
+    res
 }
 
 fn manage(cmd: Cmd, cfg: &mut config::AgentConfig) -> Result<()> {

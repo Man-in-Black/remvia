@@ -251,6 +251,7 @@ pub fn start(opts: StartOptions) {
                         video,
                         show_window: true,
                         hostname: Some(opts.device_name),
+                        raise: None,
                     };
                     if let Err(e) = crate::service::run_service(cfg, service).await {
                         warn!("Agent beendet: {e:#}");
