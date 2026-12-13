@@ -30,7 +30,9 @@ RUN set -eux; \
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+# sharing=locked: amd64 und arm64 bauen parallel und würden sonst gleichzeitig
+# dieselben Crates in den gemeinsamen Registry-Cache entpacken (os error 17).
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=remvia-target-$TARGETARCH,target=/src/target \
     set -eux; . /cross-env; t=$(cat /rust-target); \
     cargo build --release --locked -p remvia-server --target "$t"; \
