@@ -311,6 +311,25 @@ fn to_monitors(streams: &[Stream]) -> Vec<Monitor> {
         .collect()
 }
 
+/// Laufzeit für alle Portal-Aufrufe, die so lange lebt wie der Prozess.
+///
+/// ashpd hält eine einzige D-Bus-Verbindung prozessweit vor; deren Lese-Task
+/// läuft auf der Laufzeit, auf der sie angelegt wurde. Eine Laufzeit je
+/// Sitzung würde diesen Task mit der ersten Sitzung beenden – jede weitere
+/// Sitzung wartete dann ewig auf Portal-Antworten („Warte auf Bild“).
+fn portal_runtime() -> Result<&'static tokio::runtime::Runtime> {
+    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    if let Some(rt) = RT.get() {
+        return Ok(rt);
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("remvia-dbus")
+        .enable_all()
+        .build()?;
+    Ok(RT.get_or_init(|| rt))
+}
+
 fn portal_thread(
     control: bool,
     ready: SyncSender<Result<(Vec<Monitor>, OwnedFd)>>,
@@ -318,10 +337,10 @@ fn portal_thread(
     input: InputReceiver,
     current: Arc<AtomicUsize>,
 ) {
-    let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+    let rt = match portal_runtime() {
         Ok(rt) => rt,
         Err(e) => {
-            let _ = ready.send(Err(e.into()));
+            let _ = ready.send(Err(e));
             return;
         }
     };
@@ -837,4 +856,27 @@ fn pipewire_thread(
     }
     let _ = stream.disconnect();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Eine Portal-Abfrage, wie sie jede Sitzung zu Beginn macht.
+    async fn query() -> bool {
+        let fut = async { Screencast::new().await?.available_cursor_modes().await };
+        matches!(tokio::time::timeout(Duration::from_secs(5), fut).await, Ok(Ok(_)))
+    }
+
+    /// Braucht eine Sitzung mit D-Bus und xdg-desktop-portal.
+    #[test]
+    #[ignore]
+    fn zweite_sitzung_erreicht_portal() {
+        for i in 0..3 {
+            let ok = std::thread::spawn(|| portal_runtime().unwrap().block_on(query()))
+                .join()
+                .unwrap();
+            assert!(ok, "Sitzung {} bekam keine Portal-Antwort", i + 1);
+        }
+    }
 }
