@@ -124,10 +124,24 @@ pub fn format_id(id: &str) -> String {
         .join(" ")
 }
 
+/// Windows: Konsolenprogramme (cmd, remvia-ui selbst) ohne eigenes
+/// Konsolenfenster starten. Anderswo ohne Wirkung.
+pub fn hide_console(_cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        _cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
 /// Öffnet eine URL oder einen Ordner mit dem Standardprogramm.
 pub fn open_external(target: &str) {
     let res = if cfg!(target_os = "windows") {
-        std::process::Command::new("cmd").args(["/C", "start", "", target]).spawn()
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", "start", "", target]);
+        hide_console(&mut cmd);
+        cmd.spawn()
     } else if cfg!(target_os = "macos") {
         std::process::Command::new("open").arg(target).spawn()
     } else {

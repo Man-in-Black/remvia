@@ -30,6 +30,21 @@ pub enum UiEvent {
     Closed,
 }
 
+/// Windows: `remvia-ui.exe` ist ein Konsolenprogramm. Ohne dieses Flag
+/// bekäme es beim Start aus dem Agent (der selbst keine Konsole hat) ein
+/// eigenes Konsolenfenster. Die stdin/stdout-Pipes funktionieren trotzdem.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// `remvia-ui`, unter Windows ohne Konsolenfenster.
+fn ui_command() -> Result<Command> {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(ui_binary()?);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    Ok(cmd)
+}
+
 fn ui_binary() -> Result<PathBuf> {
     let exe = std::env::current_exe()?;
     let dir = exe.parent().context("Programmverzeichnis unbekannt")?;
@@ -67,7 +82,7 @@ pub async fn confirm(viewer: &str, code: &str, timeout: Duration) -> Result<bool
         return Ok(crate::android::confirm(viewer, code, timeout).await);
     }
     #[allow(unreachable_code)]
-    let mut child = Command::new(ui_binary()?)
+    let mut child = ui_command()?
         .args(["confirm", "--viewer", viewer, "--code", code])
         .args(["--timeout", &timeout.as_secs().to_string()])
         .stdin(Stdio::null())
@@ -104,7 +119,7 @@ impl Window {
             return Ok(Self { io: Io::Bridge(crate::android::open_window(args, events)) });
         }
         #[allow(unreachable_code)]
-        let mut child = Command::new(ui_binary()?)
+        let mut child = ui_command()?
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

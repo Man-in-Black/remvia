@@ -214,6 +214,7 @@ impl Home {
             cmd.arg("--password-stdin");
         }
         cmd.stdin(Stdio::piped()).stdout(Stdio::null());
+        crate::store::hide_console(&mut cmd);
         match cmd.spawn() {
             Ok(mut child) => {
                 if let (Some(pw), Some(mut stdin)) = (password, child.stdin.take()) {
