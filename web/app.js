@@ -590,6 +590,7 @@ function endSession(reason) {
   current = null;
   ui.video.srcObject = null;
   ui.auth.hidden = true;
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
   ui.session.hidden = true;
   ui.home.hidden = false;
   if (reason) {
@@ -1201,6 +1202,17 @@ ui.form.addEventListener("submit", (e) => {
 });
 ui.refresh.onclick = () => send({ type: "list_devices" });
 ui.disconnect.onclick = () => endSession("Getrennt");
+
+// Vollbild: ganze Sitzung (Leiste bleibt sichtbar), Esc beendet es.
+const fsButton = $("btn-fullscreen");
+fsButton.hidden = !document.fullscreenEnabled;
+fsButton.onclick = () => {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else $("session").requestFullscreen().then(() => surface()?.focus()).catch(() => toast("Vollbild nicht möglich"));
+};
+document.addEventListener("fullscreenchange", () => {
+  fsButton.textContent = document.fullscreenElement ? "Vollbild beenden" : "Vollbild";
+});
 setInterval(() => { if (!current) send({ type: "list_devices" }); }, 5000);
 
 // Server-Einstellungen und Anmeldestatus

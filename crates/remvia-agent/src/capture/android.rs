@@ -47,7 +47,8 @@ impl AndroidCapture {
     }
 }
 
-fn forward_input(mut input: InputReceiver) {
+fn forward_input(input: InputReceiver) {
+    let mut input = super::InputQueue::new(input);
     while let Some(ev) = input.blocking_recv() {
         crate::android::input(&ev);
     }

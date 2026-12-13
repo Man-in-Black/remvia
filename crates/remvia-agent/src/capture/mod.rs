@@ -18,6 +18,54 @@ use crate::convert::PixelLayout;
 /// Eingabe-Events vom Viewer, die die Aufnahme-Sitzung ausführen soll.
 pub type InputReceiver = tokio::sync::mpsc::UnboundedReceiver<InputEvent>;
 
+/// Liest Eingaben und fasst aufgestaute Mausbewegungen zur jeweils letzten
+/// zusammen. Sonst arbeitet ein langsamer Injektor (z. B. ein D-Bus-Aufruf je
+/// Bewegung) eine wachsende Warteschlange ab und der Zeiger hinkt hinterher.
+/// Klicks, Tasten und Rad bleiben in ihrer Reihenfolge erhalten.
+pub struct InputQueue {
+    rx: InputReceiver,
+    next: Option<InputEvent>,
+}
+
+impl InputQueue {
+    pub fn new(rx: InputReceiver) -> Self {
+        Self { rx, next: None }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub async fn recv(&mut self) -> Option<InputEvent> {
+        let ev = match self.next.take() {
+            Some(ev) => ev,
+            None => self.rx.recv().await?,
+        };
+        Some(self.latest(ev))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn blocking_recv(&mut self) -> Option<InputEvent> {
+        let ev = match self.next.take() {
+            Some(ev) => ev,
+            None => self.rx.blocking_recv()?,
+        };
+        Some(self.latest(ev))
+    }
+
+    fn latest(&mut self, mut ev: InputEvent) -> InputEvent {
+        if !matches!(ev, InputEvent::MouseMove { .. }) {
+            return ev;
+        }
+        while let Ok(n) = self.rx.try_recv() {
+            if matches!(n, InputEvent::MouseMove { .. }) {
+                ev = n;
+            } else {
+                self.next = Some(n);
+                break;
+            }
+        }
+        ev
+    }
+}
+
 #[cfg(target_os = "android")]
 mod android;
 #[cfg_attr(target_os = "android", allow(dead_code))]
@@ -68,5 +116,29 @@ pub fn open(fps: u32, input: InputReceiver, control: bool) -> Result<Box<dyn Scr
     #[cfg(target_os = "android")]
     {
         Ok(Box::new(android::AndroidCapture::open(fps, input, control)?))
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use remvia_proto::MouseButton;
+
+    fn mv(x: f32) -> InputEvent {
+        InputEvent::MouseMove { x, y: 0.0 }
+    }
+
+    #[tokio::test]
+    async fn fasst_mausbewegungen_zusammen() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        for ev in [mv(0.1), mv(0.2), mv(0.3), InputEvent::MouseButton { button: MouseButton::Left, down: true }, mv(0.4), mv(0.5)] {
+            tx.send(ev).unwrap();
+        }
+        drop(tx);
+        let mut q = InputQueue::new(rx);
+        assert!(matches!(q.recv().await, Some(InputEvent::MouseMove { x, .. }) if x == 0.3));
+        assert!(matches!(q.recv().await, Some(InputEvent::MouseButton { down: true, .. })));
+        assert!(matches!(q.recv().await, Some(InputEvent::MouseMove { x, .. }) if x == 0.5));
+        assert!(q.recv().await.is_none());
     }
 }

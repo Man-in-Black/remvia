@@ -28,7 +28,7 @@ use remvia_proto::{InputEvent, MonitorInfo, ALL_MONITORS};
 
 use super::{
     composite::{Canvas, Layout},
-    InputReceiver, RawFrame, ScreenCapture,
+    InputQueue, InputReceiver, RawFrame, ScreenCapture,
 };
 use crate::convert::PixelLayout;
 
@@ -301,7 +301,8 @@ impl ScreenCapture for DesktopCapture {
 }
 
 /// Führt die Eingaben des Viewers aus, bis der Kanal geschlossen wird.
-fn input_thread(mut input: InputReceiver, monitors: Vec<Monitor>, current: Arc<AtomicUsize>) {
+fn input_thread(input: InputReceiver, monitors: Vec<Monitor>, current: Arc<AtomicUsize>) {
+    let mut input = InputQueue::new(input);
     let layout = layout_of(&monitors);
     let mut inj = remvia_input::Injector::new();
     while let Some(ev) = input.blocking_recv() {

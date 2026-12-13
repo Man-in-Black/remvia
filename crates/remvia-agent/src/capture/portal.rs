@@ -51,7 +51,7 @@ use tracing::{debug, info, warn};
 
 use super::{
     composite::{Canvas, Layout},
-    InputReceiver, RawFrame, ScreenCapture,
+    InputQueue, InputReceiver, RawFrame, ScreenCapture,
 };
 use crate::{
     convert::PixelLayout,
@@ -520,7 +520,8 @@ impl<'a> Injector<'a> {
         }
     }
 
-    async fn run(&mut self, mut input: InputReceiver, mut stop_rx: oneshot::Receiver<()>) {
+    async fn run(&mut self, input: InputReceiver, mut stop_rx: oneshot::Receiver<()>) {
+        let mut input = InputQueue::new(input);
         if self.monitors.iter().any(|m| m.size.is_none()) {
             warn!("Bildschirmgröße unbekannt – Mausbewegungen teilweise nicht möglich");
         }

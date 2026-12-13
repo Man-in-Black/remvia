@@ -105,14 +105,18 @@ struct SessionInfo {
 }
 
 const QUALITY: [(&str, u32, u32); 3] = [("Ausgewogen", 30, 4000), ("Beste Qualität", 30, 10000), ("Niedrige Bandbreite", 15, 800)];
-const COMBOS: [(&str, &[&str]); 6] = [
+const COMBOS: [(&str, &[&str]); 7] = [
     ("Strg+Alt+Entf", &["ControlLeft", "AltLeft", "Delete"]),
     ("Super / Windows", &["MetaLeft"]),
     ("Alt+Tab", &["AltLeft", "Tab"]),
     ("Alt+F4", &["AltLeft", "F4"]),
     ("Strg+Esc", &["ControlLeft", "Escape"]),
     ("Druck", &["PrintScreen"]),
+    ("F11", &["F11"]),
 ];
+
+/// So lange steht der Hinweis nach dem Wechsel ins Vollbild.
+const FULLSCREEN_HINT: Duration = Duration::from_secs(3);
 
 pub struct Viewer {
     ctx: egui::Context,
@@ -152,6 +156,14 @@ pub struct Viewer {
     pressed: HashSet<&'static str>,
     mods: [bool; 4],
     last_pos: Option<(f32, f32)>,
+    /// Lokalen Mauszeiger über dem Bild zeigen (sofortige Rückmeldung,
+    /// der Zeiger im Bild kommt erst mit dem Video).
+    local_cursor: bool,
+    // Vollbild
+    fullscreen: bool,
+    /// Eingeblendete Werkzeugleiste im Vollbild (Fläche des letzten Bildes).
+    bar_rect: Option<egui::Rect>,
+    fullscreen_since: Option<Instant>,
     // Zwischenablage
     clip_sync: bool,
     clipboard: Option<arboard::Clipboard>,
@@ -259,6 +271,10 @@ impl Viewer {
             pressed: HashSet::new(),
             mods: [false; 4],
             last_pos: None,
+            local_cursor: true,
+            fullscreen: false,
+            bar_rect: None,
+            fullscreen_since: None,
             clip_sync: false,
             clipboard: arboard::Clipboard::new().ok(),
             clip_last: None,
@@ -313,6 +329,22 @@ impl Viewer {
             return n.to_string();
         }
         self.store.username.clone().unwrap_or_else(|| "Techniker".into())
+    }
+
+    fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        let on = !self.fullscreen;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+        self.fullscreen_since = on.then(Instant::now);
+        self.bar_rect = None;
+    }
+
+    /// Im Vollbild erscheint die Werkzeugleiste, wenn die Maus an den oberen
+    /// Rand stößt, und bleibt, solange sie darüber ist oder ein Menü offen ist.
+    fn bar_wanted(&self, ctx: &egui::Context) -> bool {
+        let pos = ctx.input(|i| i.pointer.latest_pos());
+        let top = ctx.content_rect().top();
+        pos.is_some_and(|p| p.y <= top + 2.0 || self.bar_rect.is_some_and(|r| r.expand(8.0).contains(p)))
+            || (self.bar_rect.is_some() && egui::Popup::is_any_open(ctx))
     }
 
     // -------------------------------------------------------------- Netzwerk-Ereignisse
@@ -562,12 +594,22 @@ impl Viewer {
 
     // -------------------------------------------------------------- Eingaben
 
+    fn send_move(&mut self, pos: (f32, f32)) {
+        if self.last_pos != Some(pos) {
+            self.last_pos = Some(pos);
+            self.input(&InputEvent::MouseMove { x: pos.0, y: pos.1 });
+        }
+    }
+
     fn handle_input(&mut self, ctx: &egui::Context, rect: egui::Rect, hovered: bool) {
         let events = ctx.input(|i| i.events.clone());
         let modifiers = ctx.input(|i| i.modifiers);
         let typing_elsewhere = ctx.memory(|m| m.focused().is_some());
         let keys_active = self.capture && !typing_elsewhere;
 
+        // Fläche der eingeblendeten Werkzeugleiste gehört nicht zum Bild.
+        let bar = self.bar_rect;
+        let on_image = |p: egui::Pos2| rect.contains(p) && !bar.is_some_and(|b| b.contains(p));
         let norm = |p: egui::Pos2| {
             (((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0), ((p.y - rect.top()) / rect.height()).clamp(0.0, 1.0))
         };
@@ -580,23 +622,24 @@ impl Viewer {
                 }
             }
         }
+        // Mausbewegungen eines Bildes zur letzten zusammenfassen: eine hochfrequente
+        // Maus erzeugt sonst viele Ereignisse, die das Gerät einzeln abarbeitet.
+        let mut moved: Option<(f32, f32)> = None;
         for ev in events {
             match ev {
-                egui::Event::PointerMoved(p) if rect.contains(p) => {
-                    let (x, y) = norm(p);
-                    if self.last_pos != Some((x, y)) {
-                        self.last_pos = Some((x, y));
-                        self.input(&InputEvent::MouseMove { x, y });
-                    }
-                }
+                egui::Event::PointerMoved(p) if on_image(p) => moved = Some(norm(p)),
                 egui::Event::PointerButton { pos, button, pressed, .. } => {
-                    if pressed && !rect.contains(pos) {
+                    if pressed && !on_image(pos) {
                         continue;
                     }
                     if pressed {
+                        moved = None;
                         self.capture = true;
                         let (x, y) = norm(pos);
+                        self.last_pos = Some((x, y));
                         self.input(&InputEvent::MouseMove { x, y });
+                    } else if let Some(m) = moved.take() {
+                        self.send_move(m);
                     }
                     let b = match button {
                         egui::PointerButton::Primary => MouseButton::Left,
@@ -608,6 +651,9 @@ impl Viewer {
                     self.input(&InputEvent::MouseButton { button: b, down: pressed });
                 }
                 egui::Event::MouseWheel { unit, delta, .. } if hovered => {
+                    if let Some(m) = moved.take() {
+                        self.send_move(m);
+                    }
                     let k = match unit {
                         egui::MouseWheelUnit::Point => 1.0,
                         egui::MouseWheelUnit::Line => 100.0,
@@ -643,6 +689,9 @@ impl Viewer {
                 egui::Event::WindowFocused(false) => self.release_all(),
                 _ => {}
             }
+        }
+        if let Some(m) = moved {
+            self.send_move(m);
         }
     }
 
@@ -703,6 +752,14 @@ impl Viewer {
                     let _ = self.net.cmds.send(NetCmd::Close);
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
+                let (label, tip) = if self.fullscreen {
+                    ("Vollbild beenden", "Zurück zur Fensteransicht (F11)")
+                } else {
+                    ("Vollbild", "Vollbild (F11) – die Leiste erscheint, wenn die Maus an den oberen Rand stößt")
+                };
+                if theme::small_button(ui, label, Kind::Secondary).on_hover_text(tip).clicked() {
+                    self.toggle_fullscreen(ui.ctx());
+                }
                 let Some(info) = &self.info else { return };
                 let (monitors, current, control, clip, files) =
                     (info.monitors.clone(), info.monitor, info.control, info.clipboard, info.files);
@@ -735,6 +792,16 @@ impl Viewer {
                         self.quality = q;
                         let (_, fps, kbps) = QUALITY[q];
                         self.ctrl(&ViewerControl::SetQuality { fps, bitrate_kbps: kbps });
+                    }
+                    if control {
+                        ui.separator();
+                        theme::section(ui, "Maus");
+                        ui.horizontal(|ui| {
+                            theme::toggle(ui, &mut self.local_cursor);
+                            ui.label("Lokalen Mauszeiger zeigen");
+                        })
+                        .response
+                        .on_hover_text("Zeigt den eigenen Zeiger ohne Verzögerung zusätzlich zum Zeiger im Bild");
                     }
                     if clip || control {
                         ui.separator();
@@ -984,6 +1051,16 @@ impl Viewer {
     }
 }
 
+/// Kurzer Hinweis oben im Bild, wie man das Vollbild wieder verlässt.
+fn fullscreen_hint(ui: &egui::Ui, avail: egui::Rect) {
+    let text = "Vollbild beenden: F11 – Werkzeugleiste: Maus an den oberen Rand";
+    let font = theme::semibold(13.5);
+    let galley = ui.painter().layout_no_wrap(text.into(), font, Color32::WHITE);
+    let r = egui::Rect::from_center_size(egui::pos2(avail.center().x, avail.top() + 34.0), galley.size() + egui::vec2(28.0, 16.0));
+    ui.painter().rect_filled(r, 10.0, Color32::from_black_alpha(190));
+    ui.painter().galley(r.center() - galley.size() / 2.0, galley, Color32::WHITE);
+}
+
 fn human(n: u64) -> String {
     const U: [&str; 4] = ["B", "KB", "MB", "GB"];
     let mut v = n as f64;
@@ -1038,10 +1115,36 @@ impl eframe::App for Viewer {
             }
         }
 
+        // Vollbild: Zustand vom Fenster, F11 schaltet um (an das Gerät geht F11
+        // dann über „Optionen → Tastenkombinationen“).
+        self.fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F11)) {
+            self.toggle_fullscreen(&ctx);
+        }
+
         let p = theme::pal(ui);
-        egui::Panel::top("werkzeuge").frame(egui::Frame::new().fill(p.surface).inner_margin(egui::Margin::symmetric(12, 8))).show(ui, |ui| {
-            self.toolbar(ui);
-        });
+        let bar_frame = egui::Frame::new().fill(p.surface).inner_margin(egui::Margin::symmetric(12, 8));
+        if !self.fullscreen {
+            self.bar_rect = None;
+            egui::Panel::top("werkzeuge").frame(bar_frame).show(ui, |ui| {
+                self.toolbar(ui);
+            });
+        } else if self.bar_wanted(&ctx) {
+            // Über dem Bild einblenden, damit es nicht springt.
+            let screen = ctx.content_rect();
+            let area = egui::Area::new(egui::Id::unique("vollbild-leiste"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(screen.min)
+                .show(&ctx, |ui| {
+                    bar_frame.stroke(egui::Stroke::new(1.0, p.border)).show(ui, |ui| {
+                        ui.set_width(screen.width() - 26.0);
+                        self.toolbar(ui);
+                    });
+                });
+            self.bar_rect = Some(area.response.rect);
+        } else {
+            self.bar_rect = None;
+        }
         if self.panel != Panel::None {
             egui::Panel::right("seite").resizable(true).default_size(340.0).frame(egui::Frame::new().fill(p.bg).inner_margin(14)).show(ui, |ui| {
                 if ui.input(|i| i.pointer.any_pressed()) && ui.rect_contains_pointer(ui.max_rect()) {
@@ -1094,8 +1197,18 @@ impl eframe::App for Viewer {
                 ctx.memory_mut(|m| m.surrender_focus(m.focused().unwrap_or(egui::Id::NULL)));
             }
             if self.auth == Auth::Done {
-                ctx.set_cursor_icon(if resp.hovered() { egui::CursorIcon::None } else { egui::CursorIcon::Default });
+                if resp.hovered() && !self.local_cursor {
+                    ctx.set_cursor_icon(egui::CursorIcon::None);
+                }
                 self.handle_input(&ctx, rect, resp.hovered());
+            }
+            if let Some(t) = self.fullscreen_since.filter(|_| self.fullscreen && self.bar_rect.is_none()) {
+                if t.elapsed() < FULLSCREEN_HINT {
+                    fullscreen_hint(ui, avail);
+                    ctx.request_repaint_after(FULLSCREEN_HINT.saturating_sub(t.elapsed()));
+                } else {
+                    self.fullscreen_since = None;
+                }
             }
             self.auth_overlay(ui);
         });
