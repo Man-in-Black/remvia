@@ -195,21 +195,34 @@ async fn start_web_session(app: &App, headers: &HeaderMap, user: &User, ip: IpAd
 
 // ------------------------------------------------------------------ Middleware
 
+/// Prüft, ob die Anfrage eine Sitzungs-Cookie-Anmeldung (ohne Bearer-Token) trägt.
+pub fn has_cookie_auth(headers: &HeaderMap) -> bool {
+    bearer(headers).is_none() && cookie_value(headers, COOKIE).is_some()
+}
+
+/// Prüft, ob der `Origin`-Header zum `Host`-Header passt.
+pub fn origin_matches_host(headers: &HeaderMap) -> bool {
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let origin_host = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|o| o.split_once("://").map(|(_, h)| h));
+    !host.is_empty() && origin_host == Some(host)
+}
+
 /// CSRF-Schutz: Ändernde Anfragen mit Cookie müssen vom selben Ursprung
 /// kommen. Clients mit Bearer-Token senden keine Cookies.
 pub async fn same_origin(req: Request, next: Next) -> Response {
     let m = req.method();
-    if m != Method::GET && m != Method::HEAD && req.headers().contains_key(header::COOKIE) {
+    if m != Method::GET
+        && m != Method::HEAD
+        && req.headers().contains_key(header::COOKIE)
+        && !origin_matches_host(req.headers())
+    {
         let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
-        let origin_host = req
-            .headers()
-            .get(header::ORIGIN)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|o| o.split_once("://").map(|(_, h)| h.to_string()));
-        if origin_host.as_deref() != Some(host) {
-            warn!("Anfrage mit fremdem Ursprung abgelehnt ({origin_host:?} ≠ {host})");
-            return ApiError(StatusCode::FORBIDDEN, "Ungültiger Ursprung".into()).into_response();
-        }
+        let origin = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok());
+        warn!("Anfrage mit fremdem Ursprung abgelehnt ({origin:?} ≠ {host})");
+        return ApiError(StatusCode::FORBIDDEN, "Ungültiger Ursprung".into()).into_response();
     }
     next.run(req).await
 }
@@ -1161,5 +1174,19 @@ mod tests {
         h.insert(header::COOKIE, HeaderValue::from_static("a=1; remvia_session=abc; b=2"));
         assert_eq!(cookie_value(&h, COOKIE).as_deref(), Some("abc"));
         assert_eq!(cookie_value(&h, "x"), None);
+        assert!(has_cookie_auth(&h));
+        h.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer tok"));
+        assert!(!has_cookie_auth(&h));
+    }
+
+    #[test]
+    fn origin_check() {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, HeaderValue::from_static("remote.example.org"));
+        assert!(!origin_matches_host(&h));
+        h.insert(header::ORIGIN, HeaderValue::from_static("https://remote.example.org"));
+        assert!(origin_matches_host(&h));
+        h.insert(header::ORIGIN, HeaderValue::from_static("https://evil.example.org"));
+        assert!(!origin_matches_host(&h));
     }
 }

@@ -195,10 +195,58 @@ pub fn run_check() -> i32 {
     }
 }
 
-/// Lädt das Paket nach `dir` und prüft Größe und SHA-256.
+/// Erlaubte Download-Adressen für Release-Pakete (im Normalbetrieb nur GitHub).
+fn is_allowed_download_url(url: &str) -> bool {
+    if !url.starts_with("https://") {
+        return false;
+    }
+    if std::env::var_os(URL_ENV).is_some() {
+        return true;
+    }
+    url.starts_with("https://github.com/Man-in-Black/remvia/")
+        || url.starts_with("https://objects.githubusercontent.com/")
+        || url.starts_with("https://release-assets.githubusercontent.com/")
+}
+
+/// Privates Arbeitsverzeichnis für den Update-Download (unter Unix Modus 0700,
+/// nicht im für alle beschreibbaren `/tmp` unter festem Namen).
+fn prepare_update_dir(version: &str) -> Result<PathBuf, String> {
+    let base = dirs::cache_dir()
+        .map(|d| d.join("remvia").join("updates"))
+        .unwrap_or_else(|| std::env::temp_dir().join("remvia-updates"));
+    std::fs::create_dir_all(&base).map_err(|e| format!("{}: {e}", base.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700));
+    }
+    let clean_ver: String = version
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    let dir = base.join(format!("v{clean_ver}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(dir)
+}
+
+/// Lädt das Paket nach `dir` und prüft Größe und SHA-256 (Pflicht).
 fn download(asset: &UpdateAsset, dir: &Path, progress: &dyn Fn(f32)) -> Result<PathBuf, String> {
-    if !asset.url.starts_with("https://") {
-        return Err("Download nur über HTTPS".into());
+    if !is_allowed_download_url(&asset.url) {
+        return Err("Download-Adresse nicht erlaubt (nur GitHub über HTTPS)".into());
+    }
+    let want = asset
+        .sha256
+        .as_deref()
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or("Release liefert keine gültige SHA-256-Prüfsumme – Update abgebrochen")?;
+    if asset.name.is_empty() || asset.name.contains(['/', '\\']) || asset.name.contains("..") {
+        return Err("Ungültiger Paketname im Release".into());
     }
     let mut res = http().get(&asset.url).call().map_err(|e| format!("Download fehlgeschlagen: {e}"))?;
     if !res.status().is_success() {
@@ -230,11 +278,10 @@ fn download(asset: &UpdateAsset, dir: &Path, progress: &dyn Fn(f32)) -> Result<P
     if asset.size > 0 && done != asset.size {
         return Err(format!("Download unvollständig ({done} von {} Bytes)", asset.size));
     }
-    if let Some(want) = &asset.sha256 {
-        let got = hex::encode(hasher.finalize());
-        if &got != want {
-            return Err("Prüfsumme des Downloads stimmt nicht – Update abgebrochen".into());
-        }
+    let got = hex::encode(hasher.finalize());
+    if got != want {
+        let _ = std::fs::remove_file(&path);
+        return Err("Prüfsumme des Downloads stimmt nicht – Update abgebrochen".into());
     }
     Ok(path)
 }
@@ -257,9 +304,7 @@ pub fn install(info: &UpdateInfo, progress: &dyn Fn(f32)) -> Result<Done, String
 
 fn install_as(kind: Install, info: &UpdateInfo, progress: &dyn Fn(f32)) -> Result<Done, String> {
     let asset = info.asset.as_ref().ok_or("Für diese Installation gibt es kein passendes Paket")?;
-    let dir = std::env::temp_dir().join(format!("remvia-update-{}", info.version));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let dir = prepare_update_dir(&info.version)?;
     let file = download(asset, &dir, progress)?;
     match kind {
         Install::WindowsSetup { all_users } => {
@@ -399,6 +444,7 @@ mod tests {
     /// `REMVIA_TEST_RELEASE=v0.2.5 cargo test -p remvia-ui -- --ignored tarball`
     #[test]
     #[ignore]
+    #[allow(deprecated)]
     fn tarball_install_from_github() {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let tag = std::env::var("REMVIA_TEST_RELEASE").unwrap_or_else(|_| "v0.2.5".into());
@@ -435,5 +481,22 @@ mod tests {
     #[test]
     fn current_is_not_an_update() {
         assert!(from_release(&release(), "0.3.0", &Install::Deb).unwrap().is_none());
+    }
+
+    #[test]
+    fn download_url_and_sha256_required() {
+        assert!(is_allowed_download_url("https://github.com/Man-in-Black/remvia/releases/download/v0.3.0/a.deb"));
+        assert!(is_allowed_download_url("https://objects.githubusercontent.com/github-production-release-asset/foo"));
+        assert!(!is_allowed_download_url("http://github.com/Man-in-Black/remvia/releases/download/v0.3.0/a.deb"));
+        assert!(!is_allowed_download_url("https://evil.example.org/a.deb"));
+
+        let missing_sha = UpdateAsset {
+            name: "remvia.deb".into(),
+            url: "https://github.com/Man-in-Black/remvia/releases/download/v0.3.0/remvia.deb".into(),
+            size: 10,
+            sha256: None,
+        };
+        let err = download(&missing_sha, &std::env::temp_dir(), &|_| {}).err().unwrap();
+        assert!(err.contains("SHA-256"), "{err}");
     }
 }

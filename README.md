@@ -351,6 +351,12 @@ spielen.
   - Content-Security-Policy.
 - **Uploads:** Hochgeladene Dateien landen nur im Upload-Ordner, Dateinamen werden bereinigt.
 
+## Mitwirkende
+
+- **Sascha Jelinek** ([Man-in-Black](https://github.com/Man-in-Black)) – Autor & Maintainer
+- **Claude** (Anthropic) – Co-Autor
+- **Antigravity** (Google DeepMind) – Co-Autor
+
 ## Lizenz
 
 Remvia steht unter der [Apache License 2.0](LICENSE).

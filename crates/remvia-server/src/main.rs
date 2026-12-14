@@ -268,6 +268,12 @@ async fn manage_users(db: &Db, cmd: UserCmd) -> Result<()> {
 
 // ------------------------------------------------------------------ WebSockets
 
+/// Höchstgröße einzelner WebSocket-Nachrichten und -Rahmen (Relay-Teile sind ≤ 60 KiB).
+const MAX_WS_MESSAGE: usize = 512 * 1024;
+
+/// Zeitlimit beim Weiterleiten eines Relay-Rahmens an einen vollen Empfänger.
+const RELAY_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
 async fn agent_ws(
     ws: WebSocketUpgrade,
     State(app): State<AppState>,
@@ -275,7 +281,9 @@ async fn agent_ws(
     headers: HeaderMap,
 ) -> impl IntoResponse {
     let ip = api::client_ip(&app, &headers, peer).to_string();
-    ws.on_upgrade(move |socket| handle_agent(socket, app, ip))
+    ws.max_message_size(MAX_WS_MESSAGE)
+        .max_frame_size(MAX_WS_MESSAGE)
+        .on_upgrade(move |socket| handle_agent(socket, app, ip))
 }
 
 async fn viewer_ws(
@@ -284,9 +292,18 @@ async fn viewer_ws(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
+    // CSWSH-Schutz: Browser senden Origin (und bei Web-Login das Sitzungs-Cookie).
+    let has_origin = headers.contains_key(axum::http::header::ORIGIN);
+    if (api::has_cookie_auth(&headers) || has_origin) && !api::origin_matches_host(&headers) {
+        warn!("WebSocket /ws/viewer mit fremdem Ursprung abgelehnt");
+        return (axum::http::StatusCode::FORBIDDEN, "Ungültiger Ursprung").into_response();
+    }
     let ip = api::client_ip(&app, &headers, peer).to_string();
     let user = api::current_user(&app, &headers).await;
-    ws.on_upgrade(move |socket| handle_viewer(socket, app, user, ip))
+    ws.max_message_size(MAX_WS_MESSAGE)
+        .max_frame_size(MAX_WS_MESSAGE)
+        .on_upgrade(move |socket| handle_viewer(socket, app, user, ip))
+        .into_response()
 }
 
 /// Abstand der WebSocket-Pings. Hält Verbindungen durch Proxys und
@@ -367,9 +384,21 @@ async fn handle_agent(socket: WebSocket, app: AppState, ip: String) {
             Message::Text(t) => t,
             Message::Binary(frame) => {
                 // Relay-Rahmen: unverändert an den Viewer der Sitzung.
-                let target = relay_session(&frame).and_then(|sid| app.hub.relay_target_for_agent(conn, sid));
-                if let Some(target) = target {
-                    let _ = target.send(frame).await;
+                // Bei vollem Empfänger mit Zeitlimit warten, statt den Agent
+                // (und andere Sitzungen) dauerhaft zu blockieren.
+                if let Some(sid) = relay_session(&frame).map(str::to_string) {
+                    if let Some(target) = app.hub.relay_target_for_agent(conn, &sid) {
+                        match target.try_send(frame) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(frame)) => {
+                                if tokio::time::timeout(RELAY_SEND_TIMEOUT, target.send(frame)).await.is_err() {
+                                    warn!("Sitzung {sid}: Viewer nimmt keine Relay-Daten mehr ab – Sitzung wird beendet");
+                                    app.hub.close_session_by_agent(conn, &sid, "Verbindung zu langsam");
+                                }
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {}
+                        }
+                    }
                 }
                 continue;
             }
@@ -498,9 +527,19 @@ async fn handle_viewer(socket: WebSocket, app: AppState, user: Option<User>, ip:
         let text = match msg {
             Message::Text(t) => t,
             Message::Binary(frame) => {
-                let target = relay_session(&frame).and_then(|sid| app.hub.relay_target_for_viewer(conn, sid));
-                if let Some(target) = target {
-                    let _ = target.send(frame).await;
+                if let Some(sid) = relay_session(&frame).map(str::to_string) {
+                    if let Some(target) = app.hub.relay_target_for_viewer(conn, &sid) {
+                        match target.try_send(frame) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(frame)) => {
+                                if tokio::time::timeout(RELAY_SEND_TIMEOUT, target.send(frame)).await.is_err() {
+                                    warn!("Sitzung {sid}: Agent nimmt keine Relay-Daten mehr ab – Sitzung wird beendet");
+                                    app.hub.close_session_by_viewer(conn, &sid, "Verbindung zu langsam");
+                                }
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {}
+                        }
+                    }
                 }
                 continue;
             }

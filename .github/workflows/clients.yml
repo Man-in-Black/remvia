@@ -23,6 +23,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: libvpx aus dem Cache
         id: vpx-cache
@@ -134,6 +136,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Pakete
         run: |
@@ -162,7 +166,9 @@ jobs:
           # libvpx steckt im Programm, nicht als Abhängigkeit.
           ! ldd target/release/remvia-agent target/release/remvia-ui | grep libvpx
       - name: Tests
-        run: cargo test --locked -p remvia-agent -p remvia-input -p remvia-proto
+        run: cargo test --locked -p remvia-agent -p remvia-input -p remvia-proto -p remvia-ui
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -p remvia-agent -p remvia-ui -p remvia-client -p remvia-input -p remvia-proto -- -D warnings
       - name: Pakete (.deb und tar.gz)
         run: |
           version="${GITHUB_REF_NAME#v}"

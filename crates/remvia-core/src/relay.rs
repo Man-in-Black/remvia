@@ -212,18 +212,37 @@ pub fn video_chunks(data: &[u8], keyframe: bool) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// Maximale Größe eines zusammengesetzten Video-Bildes (Schutz gegen Speichererschöpfung).
+pub const MAX_VIDEO_FRAME_SIZE: usize = 16 * 1024 * 1024;
+
 /// Setzt geteilte Video-Rahmen wieder zusammen.
 #[derive(Default)]
 pub struct VideoAssembler {
     buf: Vec<u8>,
+    discarding: bool,
 }
 
 impl VideoAssembler {
     /// Liefert (Schlüsselbild?, Bild), sobald der letzte Teil da ist.
+    /// Übergroße Bilder werden verworfen, bis das nächste Bild beginnt.
     pub fn push(&mut self, chunk: &[u8]) -> Option<(bool, Vec<u8>)> {
         let (&flags, data) = chunk.split_first()?;
+        let is_last = flags & VIDEO_LAST != 0;
+        if self.discarding {
+            if is_last {
+                self.discarding = false;
+            }
+            return None;
+        }
+        if self.buf.len().saturating_add(data.len()) > MAX_VIDEO_FRAME_SIZE {
+            self.buf.clear();
+            if !is_last {
+                self.discarding = true;
+            }
+            return None;
+        }
         self.buf.extend_from_slice(data);
-        (flags & VIDEO_LAST != 0).then(|| (flags & VIDEO_KEYFRAME != 0, std::mem::take(&mut self.buf)))
+        is_last.then(|| (flags & VIDEO_KEYFRAME != 0, std::mem::take(&mut self.buf)))
     }
 }
 
@@ -285,6 +304,20 @@ mod tests {
         assert_eq!(asm.push(&chunks[2]), Some((true, data)));
         assert!(is_vp8_keyframe(&[0x10]));
         assert!(!is_vp8_keyframe(&[0x11]));
+    }
+
+    #[test]
+    fn video_assembler_drops_oversized_frame() {
+        let mut asm = VideoAssembler::default();
+        let big = vec![0u8; MAX_VIDEO_FRAME_SIZE / 2 + 1];
+        let mut c1 = vec![0u8];
+        c1.extend_from_slice(&big);
+        let mut c2 = vec![VIDEO_LAST];
+        c2.extend_from_slice(&big);
+        assert!(asm.push(&c1).is_none());
+        assert!(asm.push(&c2).is_none());
+        // Danach funktioniert das nächste reguläre Bild wieder.
+        assert_eq!(asm.push(&[VIDEO_LAST | VIDEO_KEYFRAME, 1, 2, 3]), Some((true, vec![1, 2, 3])));
     }
 
     /// Fester Wert, den der Web-Viewer (WebCrypto) im Selbsttest nachrechnet.

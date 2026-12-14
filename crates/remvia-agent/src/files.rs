@@ -116,11 +116,12 @@ async fn send_file_inner(link: &DynLink, id: u32, path: &str) -> Result<()> {
         .unwrap_or_else(|| "datei".into());
     // Öffnen mit den Rechten des Benutzers; gelesen wird danach über das Handle.
     let (file, meta) = with_fs(move |_| {
-        let meta = std::fs::metadata(&path).context("Datei nicht gefunden")?;
+        let file = std::fs::File::open(&path).context("Datei nicht gefunden oder nicht lesbar")?;
+        let meta = file.metadata().context("Dateimetadaten nicht lesbar")?;
         if !meta.is_file() {
             bail!("Nur Dateien können heruntergeladen werden");
         }
-        Ok((std::fs::File::open(&path).context("Datei nicht lesbar")?, meta))
+        Ok((file, meta))
     })
     .await?;
     let mut file = File::from_std(file);
@@ -148,35 +149,80 @@ pub struct Upload {
     written: u64,
 }
 
-/// Nur den Dateinamen übernehmen – keine Pfadangaben, keine Steuerzeichen.
+/// Prüft, ob ein Stammname unter Windows für ein Gerät reserviert ist.
+fn is_windows_reserved(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("");
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Nur den Dateinamen übernehmen – keine Pfadangaben, keine Steuerzeichen,
+/// keine unter Windows reservierten Gerätenamen.
 pub fn sanitize_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or("");
     let cleaned: String = base
         .chars()
         .filter(|c| !c.is_control() && !matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
         .collect();
-    let cleaned = cleaned.trim().trim_start_matches('.').to_string();
+    let cleaned = cleaned
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches(['.', ' '])
+        .to_string();
     if cleaned.is_empty() {
         "datei".into()
+    } else if is_windows_reserved(&cleaned) {
+        format!("_{cleaned}")
     } else {
         cleaned
     }
 }
 
-/// Freier Name im Zielordner: `datei.txt`, `datei (1).txt`, …
-fn unique_path(dir: &Path, name: &str) -> PathBuf {
-    let candidate = dir.join(name);
-    if !candidate.exists() {
-        return candidate;
-    }
+/// Legt atomar eine neue Datei im Zielordner an: `datei.txt`, `datei (1).txt`, …
+/// Überschreibt niemals bestehende Dateien (kein TOCTOU).
+fn create_unique_file(dir: &Path, name: &str) -> Result<(PathBuf, std::fs::File)> {
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
         _ => (name.to_string(), String::new()),
     };
-    (1..)
-        .map(|i| dir.join(format!("{stem} ({i}){ext}")))
-        .find(|p| !p.exists())
-        .expect("unendliche Folge")
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    for i in 0u64.. {
+        let candidate = if i == 0 {
+            dir.join(name)
+        } else {
+            dir.join(format!("{stem} ({i}){ext}"))
+        };
+        match opts.open(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).context("Datei nicht anlegbar"),
+        }
+    }
+    unreachable!("unendliche Folge")
 }
 
 impl Upload {
@@ -186,9 +232,7 @@ impl Upload {
         let (path, file) = with_fs(move |user| {
             let dir = dir.unwrap_or_else(|| user.upload.clone());
             std::fs::create_dir_all(&dir).with_context(|| format!("Ordner {} nicht anlegbar", dir.display()))?;
-            let path = unique_path(&dir, &name);
-            let file = std::fs::File::create(&path).context("Datei nicht anlegbar")?;
-            Ok((path, file))
+            create_unique_file(&dir, &name)
         })
         .await?;
         Ok(Self { id, path, file: File::from_std(file), expected: size, written: 0 })
@@ -236,6 +280,10 @@ mod tests {
         assert_eq!(sanitize_name("a<b>c.txt"), "abc.txt");
         assert_eq!(sanitize_name(""), "datei");
         assert_eq!(sanitize_name("Bericht 2026.pdf"), "Bericht 2026.pdf");
+        assert_eq!(sanitize_name("CON"), "_CON");
+        assert_eq!(sanitize_name("nul.txt"), "_nul.txt");
+        assert_eq!(sanitize_name("Com1.log"), "_Com1.log");
+        assert_eq!(sanitize_name("name. ."), "name");
     }
 
     #[tokio::test]
