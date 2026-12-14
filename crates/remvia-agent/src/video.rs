@@ -288,12 +288,41 @@ fn draw_test_pattern(buf: &mut [u8], w: usize, h: usize, t: usize) {
 
 // ------------------------------------------------------------------ Bildschirm
 
+fn max_monitor_width(monitors: &[remvia_proto::MonitorInfo]) -> usize {
+    monitors
+        .iter()
+        .map(|m| if m.width > 0 { m.width as usize } else { 1920 })
+        .max()
+        .unwrap_or(1920)
+}
+
+/// Ganzzahliger Verkleinerungsfaktor für `to_i420`.
+///
+/// Bei [`remvia_proto::ALL_MONITORS`] gilt `max_width` je Bildschirm statt für
+/// die gesamte Leinwand, damit zwei 1080p-Monitore (3840×1080) nicht auf
+/// 960×540 je Monitor heruntergerechnet werden.
+fn scale_factor(frame_width: usize, max_width: u32, all_monitors: bool, widest_monitor: usize) -> usize {
+    let base = match max_width as usize {
+        0 => 1,
+        max => {
+            let ref_width = if all_monitors { widest_monitor.min(frame_width) } else { frame_width };
+            (ref_width / max).max(1)
+        }
+    };
+    // VP8-Grenze (16383 px) auch bei extrem breiten Setups nicht überschreiten.
+    let vp8_min = (frame_width / 16382).max(1);
+    base.max(vp8_min)
+}
+
 fn run_screen(settings: VideoSettings, ch: Channels, stop: &AtomicBool) -> Result<()> {
     let mut capture = crate::capture::open(settings.fps, ch.input, settings.control)?;
     info!("Bildschirmaufnahme gestartet");
+    let initial_monitors = capture.monitors();
+    let mut widest_monitor = max_monitor_width(&initial_monitors);
+    let mut current_monitor = capture.current_monitor();
     let _ = ch.events.send(VideoEvent::Ready {
-        monitors: capture.monitors(),
-        current: capture.current_monitor(),
+        monitors: initial_monitors,
+        current: current_monitor,
     });
 
     let mut sink = Sink::new(settings, &ch.frames, ch.keyframe.clone());
@@ -307,6 +336,7 @@ fn run_screen(settings: VideoSettings, ch: Channels, stop: &AtomicBool) -> Resul
             match cmd {
                 VideoCommand::SelectMonitor(i) => match capture.select_monitor(i) {
                     Ok(()) => {
+                        current_monitor = i;
                         dims = None;
                         last_sent = None;
                         let _ = ch.events.send(VideoEvent::MonitorChanged(i));
@@ -330,9 +360,12 @@ fn run_screen(settings: VideoSettings, ch: Channels, stop: &AtomicBool) -> Resul
                 }
                 CaptureEvent::MonitorsChanged => {
                     dims = None;
+                    let monitors = capture.monitors();
+                    widest_monitor = max_monitor_width(&monitors);
+                    current_monitor = capture.current_monitor();
                     let _ = ch.events.send(VideoEvent::Ready {
-                        monitors: capture.monitors(),
-                        current: capture.current_monitor(),
+                        monitors,
+                        current: current_monitor,
                     });
                 }
             }
@@ -357,10 +390,12 @@ fn run_screen(settings: VideoSettings, ch: Channels, stop: &AtomicBool) -> Resul
             continue;
         }
 
-        let factor = match settings.max_width as usize {
-            0 => 1,
-            max => (frame.width / max).max(1),
-        };
+        let factor = scale_factor(
+            frame.width,
+            settings.max_width,
+            current_monitor == remvia_proto::ALL_MONITORS,
+            widest_monitor,
+        );
         let (w, h) = to_i420(
             &frame.data,
             frame.width,
@@ -385,6 +420,20 @@ fn run_screen(settings: VideoSettings, ch: Channels, stop: &AtomicBool) -> Resul
 mod tests {
     use super::*;
     use crate::convert::PixelLayout;
+
+    #[test]
+    fn scale_factor_preserves_per_monitor_resolution_for_all_monitors() {
+        // Einzelner 4K-Monitor wird weiterhin halbiert.
+        assert_eq!(scale_factor(3840, 1920, false, 3840), 2);
+        // Zwei 1080p-Monitore nebeneinander (3840×1080) behalten volle Auflösung.
+        assert_eq!(scale_factor(3840, 1920, true, 1920), 1);
+        // Drei 1080p-Monitore (5760×1080) behalten volle Auflösung.
+        assert_eq!(scale_factor(5760, 1920, true, 1920), 1);
+        // Zwei 4K-Monitore (7680×2160) werden auf 1080p je Monitor halbiert.
+        assert_eq!(scale_factor(7680, 1920, true, 3840), 2);
+        // Ohne Limit bleibt Faktor 1.
+        assert_eq!(scale_factor(3840, 0, false, 3840), 1);
+    }
 
     /// Misst Konvertierung + Encoding für ein 4K-Bild (Verkleinerung auf 1080p).
     /// Ausführen mit: cargo test --release -p remvia-agent -- --ignored --nocapture

@@ -7,7 +7,7 @@ mod keys;
 use remvia_client::{decode, net};
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs::File,
     io::{BufWriter, Read, Write},
     path::PathBuf,
@@ -105,6 +105,93 @@ struct SessionInfo {
     files: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MonitorChoice {
+    Single(u32),
+    AllOneWindow,
+    AllMultiWindow,
+}
+
+/// Ausschnitt eines einzelnen Monitors auf der `ALL_MONITORS`-Leinwand.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MonitorSlice {
+    index: u32,
+    uv: egui::Rect,
+    size: egui::Vec2,
+}
+
+/// Vollbild- und Leisten-Zustand eines zusätzlichen Monitor-Fensters.
+#[derive(Default)]
+struct ExtraWindow {
+    fullscreen: bool,
+    bar_rect: Option<egui::Rect>,
+    fullscreen_since: Option<Instant>,
+}
+
+const FULL_UV: egui::Rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+
+/// Berechnet die UV-Ausschnitte aller Monitore auf der zusammengesetzten
+/// `ALL_MONITORS`-Leinwand (identisch zu `remvia_agent::capture::composite::Layout`).
+fn composite_slices(monitors: &[MonitorInfo]) -> Vec<MonitorSlice> {
+    if monitors.is_empty() {
+        return Vec::new();
+    }
+    let raw: Vec<(u32, i64, i64, i64, i64)> = monitors
+        .iter()
+        .map(|m| {
+            let w = if m.width > 0 { m.width as i64 } else { 1920 };
+            let h = if m.height > 0 { m.height as i64 } else { 1080 };
+            (m.index, m.x as i64, m.y as i64, w, h)
+        })
+        .collect();
+    let min_x = raw.iter().map(|r| r.1).min().unwrap_or(0);
+    let min_y = raw.iter().map(|r| r.2).min().unwrap_or(0);
+    let shifted: Vec<(u32, usize, usize, usize, usize)> = raw
+        .iter()
+        .map(|&(idx, x, y, w, h)| (idx, (x - min_x) as usize, (y - min_y) as usize, w as usize, h as usize))
+        .collect();
+    let canvas_w = shifted.iter().map(|r| r.1 + r.3).max().unwrap_or(2).max(2).next_multiple_of(2) as f32;
+    let canvas_h = shifted.iter().map(|r| r.2 + r.4).max().unwrap_or(2).max(2).next_multiple_of(2) as f32;
+    shifted
+        .into_iter()
+        .map(|(index, x, y, w, h)| MonitorSlice {
+            index,
+            uv: egui::Rect::from_min_max(
+                egui::pos2(x as f32 / canvas_w, y as f32 / canvas_h),
+                egui::pos2((x + w) as f32 / canvas_w, (y + h) as f32 / canvas_h),
+            ),
+            size: egui::vec2(w as f32, h as f32),
+        })
+        .collect()
+}
+
+/// Rechnet normierte Koordinaten (0..1) innerhalb eines Monitor-Ausschnitts
+/// in normierte Gesamtkoordinaten (0..1) der `ALL_MONITORS`-Leinwand um.
+fn map_uv(uv: egui::Rect, lx: f32, ly: f32) -> (f32, f32) {
+    (
+        (uv.min.x + lx.clamp(0.0, 1.0) * uv.width()).clamp(0.0, 1.0),
+        (uv.min.y + ly.clamp(0.0, 1.0) * uv.height()).clamp(0.0, 1.0),
+    )
+}
+
+fn monitor_label(m: &MonitorInfo) -> String {
+    if m.width > 0 && m.height > 0 {
+        format!("{} ({}×{})", m.name, m.width, m.height)
+    } else {
+        m.name.clone()
+    }
+}
+
+fn extra_window_size(size: egui::Vec2) -> [f32; 2] {
+    let max_w = 1280.0f32;
+    let max_h = 800.0f32;
+    if size.x <= 0.0 || size.y <= 0.0 {
+        return [max_w, max_h];
+    }
+    let scale = (max_w / size.x).min(max_h / size.y).min(1.0);
+    [(size.x * scale).max(480.0), (size.y * scale).max(320.0)]
+}
+
 const QUALITY: [(&str, u32, u32); 3] = [("Ausgewogen", 30, 4000), ("Beste Qualität", 30, 10000), ("Niedrige Bandbreite", 15, 800)];
 const COMBOS: [(&str, &[&str]); 7] = [
     ("Strg+Alt+Entf", &["ControlLeft", "AltLeft", "Delete"]),
@@ -165,6 +252,11 @@ pub struct Viewer {
     /// Eingeblendete Werkzeugleiste im Vollbild (Fläche des letzten Bildes).
     bar_rect: Option<egui::Rect>,
     fullscreen_since: Option<Instant>,
+    // Mehrere Fenster („Alle Monitore (eigene Fenster)“)
+    multi_window: bool,
+    extra_windows: BTreeMap<u32, ExtraWindow>,
+    awaiting_monitor_frame: bool,
+    last_title: String,
     // Zwischenablage
     clip_sync: bool,
     clipboard: Option<arboard::Clipboard>,
@@ -276,6 +368,10 @@ impl Viewer {
             fullscreen: false,
             bar_rect: None,
             fullscreen_since: None,
+            multi_window: false,
+            extra_windows: BTreeMap::new(),
+            awaiting_monitor_frame: false,
+            last_title: String::new(),
             clip_sync: false,
             clipboard: arboard::Clipboard::new().ok(),
             clip_last: None,
@@ -341,11 +437,74 @@ impl Viewer {
 
     /// Im Vollbild erscheint die Werkzeugleiste, wenn die Maus an den oberen
     /// Rand stößt, und bleibt, solange sie darüber ist oder ein Menü offen ist.
-    fn bar_wanted(&self, ctx: &egui::Context) -> bool {
+    fn bar_wanted_for(ctx: &egui::Context, bar_rect: Option<egui::Rect>) -> bool {
         let pos = ctx.input(|i| i.pointer.latest_pos());
         let top = ctx.content_rect().top();
-        pos.is_some_and(|p| p.y <= top + 2.0 || self.bar_rect.is_some_and(|r| r.expand(8.0).contains(p)))
-            || (self.bar_rect.is_some() && egui::Popup::is_any_open(ctx))
+        pos.is_some_and(|p| p.y <= top + 2.0 || bar_rect.is_some_and(|r| r.expand(8.0).contains(p)))
+            || (bar_rect.is_some() && egui::Popup::is_any_open(ctx))
+    }
+
+    fn sync_extra_windows(&mut self, reopen_all: bool) {
+        let Some(info) = &self.info else {
+            self.multi_window = false;
+            self.extra_windows.clear();
+            return;
+        };
+        if info.monitors.len() < 2 {
+            self.multi_window = false;
+            self.extra_windows.clear();
+            return;
+        }
+        let valid: HashSet<u32> = info.monitors.iter().skip(1).map(|m| m.index).collect();
+        self.extra_windows.retain(|idx, _| valid.contains(idx));
+        if reopen_all {
+            for m in info.monitors.iter().skip(1) {
+                self.extra_windows.entry(m.index).or_default();
+            }
+        }
+        if self.extra_windows.is_empty() {
+            self.multi_window = false;
+        }
+    }
+
+    fn enter_multi_window(&mut self) {
+        let Some(info) = &self.info else { return };
+        if info.monitors.len() < 2 {
+            return;
+        }
+        let need_switch = info.monitor != ALL_MONITORS;
+        self.multi_window = true;
+        self.sync_extra_windows(true);
+        if need_switch {
+            self.awaiting_monitor_frame = true;
+            self.ctrl(&ViewerControl::SelectMonitor { index: ALL_MONITORS });
+        }
+    }
+
+    fn exit_multi_window(&mut self) {
+        self.multi_window = false;
+        self.extra_windows.clear();
+    }
+
+    fn update_main_title(&mut self, ctx: &egui::Context) {
+        let base = if self.hostname.is_empty() {
+            format!("Remvia – {}", store::format_id(&self.opts.device_id))
+        } else {
+            format!("Remvia – {} ({})", self.hostname, store::format_id(&self.opts.device_id))
+        };
+        let title = if self.multi_window {
+            if let Some(first) = self.info.as_ref().and_then(|i| i.monitors.first()) {
+                format!("{base} · {}", first.name)
+            } else {
+                base
+            }
+        } else {
+            base
+        };
+        if title != self.last_title {
+            self.last_title = title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
     }
 
     // -------------------------------------------------------------- Netzwerk-Ereignisse
@@ -380,6 +539,7 @@ impl Viewer {
                 NetEvent::Closed(reason) => {
                     eprintln!("[viewer] Sitzung beendet: {reason}");
                     self.release_all();
+                    self.exit_multi_window();
                     self.closed = Some(reason);
                 }
             }
@@ -424,7 +584,11 @@ impl Viewer {
                 }
             }
             AgentControl::SessionInfo { monitors, monitor, control, clipboard, files } => {
+                let was_multi = self.multi_window;
                 self.info = Some(SessionInfo { monitors, monitor, control, clipboard, files });
+                if was_multi {
+                    self.sync_extra_windows(true);
+                }
                 let (_, fps, kbps) = QUALITY[self.quality];
                 if self.quality != 0 {
                     self.ctrl(&ViewerControl::SetQuality { fps, bitrate_kbps: kbps });
@@ -434,6 +598,10 @@ impl Viewer {
                 if let Some(i) = &mut self.info {
                     i.monitor = index;
                 }
+                if index != ALL_MONITORS {
+                    self.exit_multi_window();
+                }
+                self.awaiting_monitor_frame = true;
             }
             AgentControl::Clipboard { text } => {
                 if self.clip_sync {
@@ -604,17 +772,26 @@ impl Viewer {
         }
     }
 
-    fn handle_input(&mut self, ctx: &egui::Context, rect: egui::Rect, hovered: bool) {
+    fn handle_input(
+        &mut self,
+        ctx: &egui::Context,
+        rect: egui::Rect,
+        hovered: bool,
+        uv: egui::Rect,
+        bar_rect: Option<egui::Rect>,
+    ) {
         let events = ctx.input(|i| i.events.clone());
         let modifiers = ctx.input(|i| i.modifiers);
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         let typing_elsewhere = ctx.memory(|m| m.focused().is_some());
-        let keys_active = self.capture && !typing_elsewhere;
+        let keys_active = self.capture && focused && !typing_elsewhere;
 
         // Fläche der eingeblendeten Werkzeugleiste gehört nicht zum Bild.
-        let bar = self.bar_rect;
-        let on_image = |p: egui::Pos2| rect.contains(p) && !bar.is_some_and(|b| b.contains(p));
+        let on_image = |p: egui::Pos2| rect.contains(p) && !bar_rect.is_some_and(|b| b.contains(p));
         let norm = |p: egui::Pos2| {
-            (((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0), ((p.y - rect.top()) / rect.height()).clamp(0.0, 1.0))
+            let lx = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+            let ly = ((p.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+            map_uv(uv, lx, ly)
         };
         if keys_active {
             for (i, (code, get)) in keys::MODIFIERS.iter().enumerate() {
@@ -842,22 +1019,56 @@ impl Viewer {
                 });
 
                 if monitors.len() > 1 {
-                    let label = |i: u32| {
-                        if i == ALL_MONITORS {
-                            "Alle Monitore".to_string()
-                        } else {
-                            monitors.iter().find(|m| m.index == i).map(|m| format!("{} ({}×{})", m.name, m.width, m.height)).unwrap_or_default()
+                    let cur_choice = if self.multi_window {
+                        MonitorChoice::AllMultiWindow
+                    } else if current == ALL_MONITORS {
+                        MonitorChoice::AllOneWindow
+                    } else {
+                        MonitorChoice::Single(current)
+                    };
+                    let label = |c: MonitorChoice| match c {
+                        MonitorChoice::AllOneWindow => "Alle Monitore (ein Fenster)".to_string(),
+                        MonitorChoice::AllMultiWindow => "Alle Monitore (eigene Fenster)".to_string(),
+                        MonitorChoice::Single(i) => {
+                            monitors.iter().find(|m| m.index == i).map(monitor_label).unwrap_or_default()
                         }
                     };
-                    let mut sel = current;
-                    egui::ComboBox::from_id_salt("monitor").selected_text(label(current)).width(190.0).show_ui(ui, |ui| {
+                    let mut sel = cur_choice;
+                    let mut reopen_multi = false;
+                    egui::ComboBox::from_id_salt("monitor").selected_text(label(cur_choice)).width(230.0).show_ui(ui, |ui| {
                         for m in &monitors {
-                            ui.selectable_value(&mut sel, m.index, label(m.index));
+                            ui.selectable_value(&mut sel, MonitorChoice::Single(m.index), monitor_label(m));
                         }
-                        ui.selectable_value(&mut sel, ALL_MONITORS, "Alle Monitore");
+                        ui.separator();
+                        ui.selectable_value(&mut sel, MonitorChoice::AllOneWindow, "Alle Monitore (ein Fenster)");
+                        if ui
+                            .selectable_value(&mut sel, MonitorChoice::AllMultiWindow, "Alle Monitore (eigene Fenster)")
+                            .clicked()
+                        {
+                            reopen_multi = true;
+                        }
                     });
-                    if sel != current {
-                        self.ctrl(&ViewerControl::SelectMonitor { index: sel });
+                    if sel != cur_choice {
+                        match sel {
+                            MonitorChoice::Single(i) => {
+                                self.exit_multi_window();
+                                self.awaiting_monitor_frame = true;
+                                self.ctrl(&ViewerControl::SelectMonitor { index: i });
+                            }
+                            MonitorChoice::AllOneWindow => {
+                                self.exit_multi_window();
+                                if current != ALL_MONITORS {
+                                    self.awaiting_monitor_frame = true;
+                                    self.ctrl(&ViewerControl::SelectMonitor { index: ALL_MONITORS });
+                                }
+                            }
+                            MonitorChoice::AllMultiWindow => {
+                                self.enter_multi_window();
+                            }
+                        }
+                    } else if reopen_multi && self.multi_window {
+                        // Falls ein einzelnes Zusatzfenster geschlossen wurde, alle wieder öffnen.
+                        self.sync_extra_windows(true);
                     }
                 }
             });
@@ -1052,6 +1263,151 @@ impl Viewer {
                 });
         });
     }
+
+    /// Öffnet und aktualisiert je ein eigenes OS-Fenster für jeden weiteren
+    /// aktiven Monitor im Modus „Alle Monitore (eigene Fenster)“.
+    fn show_extra_windows(&mut self, ctx: &egui::Context, slices: &[MonitorSlice]) {
+        if !self.multi_window || self.auth != Auth::Done || self.closed.is_some() {
+            return;
+        }
+        let Some(info) = &self.info else { return };
+        let ready = info.monitor == ALL_MONITORS && !self.awaiting_monitor_frame;
+        let host = if self.hostname.is_empty() { store::format_id(&self.opts.device_id) } else { self.hostname.clone() };
+        let monitors: Vec<(MonitorInfo, MonitorSlice)> = info
+            .monitors
+            .iter()
+            .skip(1)
+            .filter(|m| self.extra_windows.contains_key(&m.index))
+            .filter_map(|m| slices.iter().find(|s| s.index == m.index).map(|&s| (m.clone(), s)))
+            .collect();
+
+        let mut closed_windows = Vec::new();
+        let mut merge_to_single = false;
+        let texture_id = self.texture.as_ref().map(|t| t.id());
+
+        for (mon, slice) in monitors {
+            let vp_id = egui::ViewportId::from_hash_of(("remvia-monitor", mon.index));
+            let title = format!("Remvia – {host} · {}", mon.name);
+            let builder = theme::viewport(&title, extra_window_size(slice.size)).with_min_inner_size([420.0, 300.0]);
+
+            ctx.show_viewport_immediate(vp_id, builder, |vp_ui, _class| {
+                let vp_ctx = vp_ui.ctx().clone();
+                let mut win = self.extra_windows.remove(&mon.index).unwrap_or_default();
+
+                win.fullscreen = vp_ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                if vp_ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F11)) {
+                    let on = !win.fullscreen;
+                    vp_ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+                    win.fullscreen_since = on.then(Instant::now);
+                    win.bar_rect = None;
+                }
+
+                let p = theme::pal(vp_ui);
+                let bar_frame = egui::Frame::new().fill(p.surface).inner_margin(egui::Margin::symmetric(12, 6));
+                let draw_bar = |ui: &mut egui::Ui, win: &mut ExtraWindow, merge: &mut bool| {
+                    ui.horizontal(|ui| {
+                        ui.label(theme::strong(&mon.name));
+                        if mon.width > 0 && mon.height > 0 {
+                            ui.label(theme::hint(ui, format!("{}×{}", mon.width, mon.height)));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let (label, tip) = if win.fullscreen {
+                                ("Vollbild beenden", "Zurück zur Fensteransicht (F11)")
+                            } else {
+                                ("Vollbild", "Vollbild (F11) – die Leiste erscheint, wenn die Maus an den oberen Rand stößt")
+                            };
+                            if theme::small_button(ui, label, Kind::Secondary).on_hover_text(tip).clicked() {
+                                let on = !win.fullscreen;
+                                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+                                win.fullscreen_since = on.then(Instant::now);
+                                win.bar_rect = None;
+                            }
+                            if theme::small_button(ui, "In ein Fenster", Kind::Ghost)
+                                .on_hover_text("Alle Monitore wieder zusammen in einem Fenster anzeigen")
+                                .clicked()
+                            {
+                                *merge = true;
+                            }
+                        });
+                    });
+                };
+
+                if !win.fullscreen {
+                    win.bar_rect = None;
+                    egui::Panel::top(("werkzeuge-extra", mon.index)).frame(bar_frame).show(vp_ui, |ui| {
+                        draw_bar(ui, &mut win, &mut merge_to_single);
+                    });
+                } else if Self::bar_wanted_for(&vp_ctx, win.bar_rect) {
+                    let screen = vp_ctx.content_rect();
+                    let area = egui::Area::new(egui::Id::unique(("vollbild-leiste-extra", mon.index)))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(screen.min)
+                        .show(&vp_ctx, |ui| {
+                            bar_frame.stroke(egui::Stroke::new(1.0, p.border)).show(ui, |ui| {
+                                ui.set_width(screen.width() - 26.0);
+                                draw_bar(ui, &mut win, &mut merge_to_single);
+                            });
+                        });
+                    win.bar_rect = Some(area.response.rect);
+                } else {
+                    win.bar_rect = None;
+                }
+
+                egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::from_rgb(10, 11, 13))).show(vp_ui, |ui| {
+                    let avail = ui.available_rect_before_wrap();
+                    let rect = match texture_id.filter(|_| ready) {
+                        Some(tex_id) => {
+                            let scale = (avail.width() / slice.size.x).min(avail.height() / slice.size.y);
+                            let r = egui::Rect::from_center_size(avail.center(), slice.size * scale);
+                            ui.painter().image(tex_id, r, slice.uv, Color32::WHITE);
+                            r
+                        }
+                        None => {
+                            ui.painter().text(avail.center(), egui::Align2::CENTER_CENTER, "Warte auf Bild …", theme::semibold(15.0), p.muted);
+                            avail
+                        }
+                    };
+                    let resp = ui.interact(avail, egui::Id::unique(("bild-extra", mon.index)), egui::Sense::click_and_drag());
+                    if resp.clicked() || resp.drag_started() {
+                        self.capture = true;
+                        vp_ctx.memory_mut(|m| m.surrender_focus(m.focused().unwrap_or(egui::Id::NULL)));
+                    }
+                    if ready {
+                        if resp.hovered() && !self.local_cursor {
+                            vp_ctx.set_cursor_icon(egui::CursorIcon::None);
+                        }
+                        self.handle_input(&vp_ctx, rect, resp.hovered(), slice.uv, win.bar_rect);
+                    }
+                    if let Some(t) = win.fullscreen_since.filter(|_| win.fullscreen && win.bar_rect.is_none()) {
+                        if t.elapsed() < FULLSCREEN_HINT {
+                            fullscreen_hint(ui, avail);
+                            vp_ctx.request_repaint_after(FULLSCREEN_HINT.saturating_sub(t.elapsed()));
+                        } else {
+                            win.fullscreen_since = None;
+                        }
+                    }
+                });
+
+                if vp_ctx.input(|i| i.viewport().close_requested()) {
+                    self.release_all();
+                    closed_windows.push(mon.index);
+                } else {
+                    self.extra_windows.insert(mon.index, win);
+                }
+            });
+        }
+
+        if merge_to_single {
+            self.exit_multi_window();
+            return;
+        }
+        for idx in closed_windows {
+            self.extra_windows.remove(&idx);
+        }
+        if self.multi_window && self.extra_windows.is_empty() {
+            self.multi_window = false;
+        }
+    }
 }
 
 /// Kurzer Hinweis oben im Bild, wie man das Vollbild wieder verlässt.
@@ -1095,8 +1451,12 @@ impl eframe::App for Viewer {
                 Some(t) => t.set(color, egui::TextureOptions::LINEAR),
                 None => self.texture = Some(ctx.load_texture("bild", color, egui::TextureOptions::LINEAR)),
             }
+            if !self.multi_window || self.info.as_ref().is_some_and(|i| i.monitor == ALL_MONITORS) {
+                self.awaiting_monitor_frame = false;
+            }
             self.fps_frames += 1;
         }
+        self.update_main_title(&ctx);
         if self.fps_t.elapsed() >= Duration::from_secs(1) {
             self.fps = self.fps_frames;
             self.fps_frames = 0;
@@ -1132,7 +1492,7 @@ impl eframe::App for Viewer {
             egui::Panel::top("werkzeuge").frame(bar_frame).show(ui, |ui| {
                 self.toolbar(ui);
             });
-        } else if self.bar_wanted(&ctx) {
+        } else if Self::bar_wanted_for(&ctx, self.bar_rect) {
             // Über dem Bild einblenden, damit es nicht springt.
             let screen = ctx.content_rect();
             let area = egui::Area::new(egui::Id::unique("vollbild-leiste"))
@@ -1157,6 +1517,17 @@ impl eframe::App for Viewer {
             });
         }
 
+        let slices = if self.multi_window {
+            self.info.as_ref().map(|i| composite_slices(&i.monitors)).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let multi_ready = self.multi_window
+            && self.info.as_ref().is_some_and(|i| i.monitor == ALL_MONITORS)
+            && !self.awaiting_monitor_frame;
+        let main_slice = multi_ready.then(|| slices.first().copied()).flatten();
+        let main_uv = main_slice.map_or(FULL_UV, |s| s.uv);
+
         egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::from_rgb(10, 11, 13))).show(ui, |ui| {
             let avail = ui.available_rect_before_wrap();
             if let Some(reason) = self.closed.clone() {
@@ -1179,17 +1550,19 @@ impl eframe::App for Viewer {
                 });
                 return;
             }
-            let rect = match &self.texture {
+            let show_image = !self.multi_window || multi_ready;
+            let rect = match self.texture.as_ref().filter(|_| show_image) {
                 Some(t) => {
-                    let size = t.resolution_vec2();
+                    let size = main_slice.map_or_else(|| t.resolution_vec2(), |s| s.size);
                     let scale = (avail.width() / size.x).min(avail.height() / size.y);
                     let r = egui::Rect::from_center_size(avail.center(), size * scale);
-                    ui.painter().image(t.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                    ui.painter().image(t.id(), r, main_uv, Color32::WHITE);
                     r
                 }
                 None => {
                     if self.auth == Auth::Done {
-                        ui.painter().text(avail.center(), egui::Align2::CENTER_CENTER, &self.status, theme::semibold(15.0), p.muted);
+                        let msg = if self.multi_window { "Warte auf Bild …" } else { &self.status };
+                        ui.painter().text(avail.center(), egui::Align2::CENTER_CENTER, msg, theme::semibold(15.0), p.muted);
                     }
                     avail
                 }
@@ -1199,11 +1572,11 @@ impl eframe::App for Viewer {
                 self.capture = true;
                 ctx.memory_mut(|m| m.surrender_focus(m.focused().unwrap_or(egui::Id::NULL)));
             }
-            if self.auth == Auth::Done {
+            if self.auth == Auth::Done && show_image {
                 if resp.hovered() && !self.local_cursor {
                     ctx.set_cursor_icon(egui::CursorIcon::None);
                 }
-                self.handle_input(&ctx, rect, resp.hovered());
+                self.handle_input(&ctx, rect, resp.hovered(), main_uv, self.bar_rect);
             }
             if let Some(t) = self.fullscreen_since.filter(|_| self.fullscreen && self.bar_rect.is_none()) {
                 if t.elapsed() < FULLSCREEN_HINT {
@@ -1216,9 +1589,46 @@ impl eframe::App for Viewer {
             self.auth_overlay(ui);
         });
 
+        self.show_extra_windows(&ctx, &slices);
+
         if ctx.input(|i| i.viewport().close_requested()) {
             self.release_all();
+            self.exit_multi_window();
             let _ = self.net.cmds.send(NetCmd::Close);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mon(index: u32, x: i32, y: i32, width: u32, height: u32) -> MonitorInfo {
+        MonitorInfo { index, name: format!("Bildschirm {}", index + 1), width, height, x, y }
+    }
+
+    #[test]
+    fn composite_slices_two_monitors() {
+        let slices = composite_slices(&[mon(0, 0, 0, 1920, 1080), mon(1, 1920, 0, 1280, 1024)]);
+        assert_eq!(slices.len(), 2);
+        // Leinwand: 3200×1080
+        assert!((slices[0].uv.min.x - 0.0).abs() < 1e-6);
+        assert!((slices[0].uv.max.x - 1920.0 / 3200.0).abs() < 1e-6);
+        assert!((slices[0].uv.max.y - 1.0).abs() < 1e-6);
+
+        assert!((slices[1].uv.min.x - 1920.0 / 3200.0).abs() < 1e-6);
+        assert!((slices[1].uv.max.x - 1.0).abs() < 1e-6);
+        assert!((slices[1].uv.max.y - 1024.0 / 1080.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn map_uv_maps_secondary_window_to_canvas() {
+        let slices = composite_slices(&[mon(0, 0, 0, 1920, 1080), mon(1, 1920, 0, 1920, 1080)]);
+        // Mitte des zweiten Monitors → x = 0.75, y = 0.5 auf der Gesamtleinwand
+        let (nx, ny) = map_uv(slices[1].uv, 0.5, 0.5);
+        assert!((nx - 0.75).abs() < 1e-6);
+        assert!((ny - 0.5).abs() < 1e-6);
+        // Volles Bild bleibt unverändert
+        assert_eq!(map_uv(FULL_UV, 0.25, 0.75), (0.25, 0.75));
     }
 }
