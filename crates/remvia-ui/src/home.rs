@@ -10,7 +10,7 @@ use std::{
 };
 
 use eframe::egui;
-use remvia_proto::{UiConfig, UiLine as Line, UpdateInfo};
+use remvia_proto::{ActiveSession, UiConfig, UiLine as Line, UpdateInfo};
 use serde_json::{json, Value};
 
 use crate::{
@@ -29,6 +29,8 @@ struct FromAgent {
     result: Option<(bool, String, Instant)>,
     /// Neue Version (vom Agent gemeldet).
     update: Option<UpdateInfo>,
+    /// Aktuell verbundene eingehende Fernwartungs-Sitzungen.
+    sessions: Vec<ActiveSession>,
 }
 
 /// Fortschritt des Self-Updates.
@@ -114,6 +116,7 @@ pub fn run(id: String) -> i32 {
                             Line::Config(c) => s.config = Some(c),
                             Line::Result { ok, message } => s.result = Some((ok, message, Instant::now())),
                             Line::Update(info) => s.update = Some(info),
+                            Line::Sessions { sessions } => s.sessions = sessions,
                             Line::Raise => {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -390,7 +393,10 @@ impl Home {
     }
 
     fn header(&self, ui: &mut egui::Ui) {
-        let online = self.state.lock().unwrap().online;
+        let (online, active_count) = {
+            let s = self.state.lock().unwrap();
+            (s.online, s.sessions.len())
+        };
         ui.horizontal(|ui| {
             theme::logo(ui, 30.0);
             ui.label(theme::title("Remvia", 19.0));
@@ -401,13 +407,55 @@ impl Home {
                 } else {
                     theme::pill(ui, p.danger, "Offline", false).on_hover_text("Keine Verbindung zum Server");
                 }
+                if active_count > 0 {
+                    let label = if active_count == 1 {
+                        "1 Verbindung".to_string()
+                    } else {
+                        format!("{active_count} Verbindungen")
+                    };
+                    theme::pill(ui, p.warn, &label, false)
+                        .on_hover_text("Aktive Fernwartung auf diesem Gerät – unter „Dieses Gerät“ trennbar");
+                }
             });
         });
     }
 
     fn tab_device(&mut self, ui: &mut egui::Ui) {
-        let otp = self.state.lock().unwrap().otp.clone();
+        let (otp, sessions) = {
+            let s = self.state.lock().unwrap();
+            (s.otp.clone(), s.sessions.clone())
+        };
         let p = theme::pal(ui);
+        if !sessions.is_empty() {
+            theme::card(ui, |ui| {
+                theme::section(ui, "Aktive Verbindungen");
+                for (idx, s) in sessions.iter().enumerate() {
+                    if idx > 0 {
+                        ui.add_space(4.0);
+                        theme::divider(ui);
+                        ui.add_space(4.0);
+                    }
+                    let short_id = &s.session_id[..8.min(s.session_id.len())];
+                    ui.horizontal(|ui| {
+                        theme::avatar(ui, &s.viewer_name, Some(true));
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.label(theme::strong(&s.viewer_name));
+                            ui.label(theme::hint(ui, format!("Sitzung {short_id}")));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::small_button(ui, "Trennen", theme::Kind::Danger)
+                                .on_hover_text("Diese Verbindung sofort beenden")
+                                .clicked()
+                            {
+                                emit(&Line::DisconnectSession { session_id: s.session_id.clone() });
+                            }
+                        });
+                    });
+                }
+            });
+            ui.add_space(10.0);
+        }
         ui.label(theme::muted(ui, "Nennen Sie diese Daten Ihrem Techniker."));
         ui.add_space(2.0);
         theme::card(ui, |ui| {

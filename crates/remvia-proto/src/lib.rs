@@ -453,6 +453,8 @@ pub enum UiLine {
     Raise,
     /// Neue Version verfügbar (auch an das Symbol im Infobereich).
     Update(UpdateInfo),
+    /// Aktuell verbundene Fernwartungs-Sitzungen auf diesem Gerät.
+    Sessions { sessions: Vec<ActiveSession> },
 
     // Symbol im Infobereich → Agent
     /// Hauptfenster öffnen.
@@ -463,6 +465,8 @@ pub enum UiLine {
     // Hauptfenster: Fenster → Agent
     NewOtp,
     GetConfig,
+    /// Eine aktive eingehende Sitzung vom Gerät aus trennen.
+    DisconnectSession { session_id: SessionId },
     SetOptions {
         #[serde(default)]
         confirm: Option<bool>,
@@ -490,6 +494,13 @@ pub enum UiLine {
     SetServer { url: String },
     /// Gerät dem angemeldeten Konto zuordnen (API-Token).
     Claim { token: String },
+}
+
+/// Eine aktive eingehende Sitzung (Anzeige im Hauptfenster des Geräts).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActiveSession {
+    pub session_id: SessionId,
+    pub viewer_name: String,
 }
 
 /// Einstellungen des Agents für das Hauptfenster.

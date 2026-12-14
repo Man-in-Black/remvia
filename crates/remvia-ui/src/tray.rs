@@ -8,7 +8,7 @@
 //! Linux: StatusNotifierItem über D-Bus (KDE, GNOME mit AppIndicator-
 //! Erweiterung, Xfce, …), ohne GTK. Windows/macOS: `tray-icon`.
 
-use remvia_proto::UiLine as Line;
+use remvia_proto::{ActiveSession, UiLine as Line};
 
 use crate::dialogs::emit;
 
@@ -18,6 +18,8 @@ struct State {
     online: bool,
     /// Neue Version, falls verfügbar.
     update: Option<String>,
+    /// Aktuell verbundene eingehende Fernwartungs-Sitzungen.
+    sessions: Vec<ActiveSession>,
 }
 
 impl State {
@@ -26,21 +28,36 @@ impl State {
         match line {
             Line::Status { online } => self.online = online,
             Line::Update(info) => self.update = Some(info.version),
+            Line::Sessions { sessions } => self.sessions = sessions,
             _ => return false,
         }
         true
     }
 
     fn tooltip(&self) -> String {
-        let status = if self.online { "Bereit" } else { "Offline" };
-        match &self.update {
-            Some(v) => format!("Remvia – {status}\nUpdate auf {v} verfügbar"),
-            None => format!("Remvia – {status}"),
+        let mut lines = vec![format!("Remvia – {}", if self.online { "Bereit" } else { "Offline" })];
+        match self.sessions.len() {
+            0 => {}
+            1 => lines.push(format!("Fernwartung aktiv: {}", self.sessions[0].viewer_name)),
+            n => lines.push(format!("{n} Fernwartungen aktiv")),
         }
+        if let Some(v) = &self.update {
+            lines.push(format!("Update auf {v} verfügbar"));
+        }
+        lines.join("\n")
     }
 
     fn update_label(&self) -> Option<String> {
         self.update.as_ref().map(|v| format!("Update auf {v} verfügbar …"))
+    }
+
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    fn disconnect_label(&self) -> Option<String> {
+        match self.sessions.len() {
+            0 => None,
+            1 => Some(format!("Verbindung trennen ({})", self.sessions[0].viewer_name)),
+            n => Some(format!("Alle Verbindungen trennen ({n})")),
+        }
     }
 }
 
@@ -96,6 +113,38 @@ mod platform {
                 ..Default::default()
             }
             .into()];
+            if !self.state.sessions.is_empty() {
+                items.push(MenuItem::Separator);
+                for s in &self.state.sessions {
+                    let id = s.session_id.clone();
+                    items.push(
+                        StandardItem {
+                            label: format!("Verbindung trennen ({})", s.viewer_name),
+                            icon_name: "network-disconnect".into(),
+                            activate: Box::new(move |_: &mut Self| {
+                                emit(&Line::DisconnectSession { session_id: id.clone() });
+                            }),
+                            ..Default::default()
+                        }
+                        .into(),
+                    );
+                }
+                if self.state.sessions.len() > 1 {
+                    items.push(
+                        StandardItem {
+                            label: "Alle Verbindungen trennen".into(),
+                            icon_name: "network-disconnect".into(),
+                            activate: Box::new(|this: &mut Self| {
+                                for s in &this.state.sessions {
+                                    emit(&Line::DisconnectSession { session_id: s.session_id.clone() });
+                                }
+                            }),
+                            ..Default::default()
+                        }
+                        .into(),
+                    );
+                }
+            }
             if let Some(label) = self.state.update_label() {
                 items.push(
                     StandardItem {
@@ -176,6 +225,8 @@ mod platform {
         tray: Option<TrayIcon>,
         menu: Menu,
         open: MenuItem,
+        disconnect: MenuItem,
+        disconnect_shown: bool,
         update: MenuItem,
         update_shown: bool,
         quit: MenuItem,
@@ -187,10 +238,20 @@ mod platform {
             if let Some(t) = &self.tray {
                 let _ = t.set_tooltip(Some(self.state.tooltip()));
             }
+            if let Some(label) = self.state.disconnect_label() {
+                self.disconnect.set_text(label);
+                if !self.disconnect_shown {
+                    self.disconnect_shown = self.menu.insert(&self.disconnect, 1).is_ok();
+                }
+            } else if self.disconnect_shown {
+                let _ = self.menu.remove(&self.disconnect);
+                self.disconnect_shown = false;
+            }
             if let Some(label) = self.state.update_label() {
                 self.update.set_text(label);
                 if !self.update_shown {
-                    self.update_shown = self.menu.insert(&self.update, 1).is_ok();
+                    let pos = if self.disconnect_shown { 2 } else { 1 };
+                    self.update_shown = self.menu.insert(&self.update, pos).is_ok();
                 }
             }
         }
@@ -231,6 +292,10 @@ mod platform {
                 Ev::Menu(e) => {
                     if e.id == *self.open.id() || e.id == *self.update.id() {
                         emit(&Line::Show);
+                    } else if e.id == *self.disconnect.id() {
+                        for s in &self.state.sessions {
+                            emit(&Line::DisconnectSession { session_id: s.session_id.clone() });
+                        }
                     } else if e.id == *self.quit.id() {
                         emit(&Line::Quit);
                     }
@@ -289,13 +354,24 @@ mod platform {
         });
 
         let open = MenuItem::new(OPEN, true, None);
+        let disconnect = MenuItem::new("", true, None);
         let update = MenuItem::new("", true, None);
         let quit = MenuItem::new(QUIT, true, None);
         let menu = Menu::new();
         let _ = menu.append(&open);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&quit);
-        let mut app = App { tray: None, menu, open, update, update_shown: false, quit, state: State::default() };
+        let mut app = App {
+            tray: None,
+            menu,
+            open,
+            disconnect,
+            disconnect_shown: false,
+            update,
+            update_shown: false,
+            quit,
+            state: State::default(),
+        };
         match event_loop.run_app(&mut app) {
             Ok(()) => 0,
             Err(e) => {
@@ -311,5 +387,40 @@ mod platform {
     pub fn run() -> i32 {
         eprintln!("Symbol im Infobereich wird auf diesem System nicht unterstützt");
         2
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_tracks_active_sessions_for_tooltip_and_menu() {
+        let mut st = State::default();
+        st.apply(Line::Status { online: true });
+        assert_eq!(st.tooltip(), "Remvia – Bereit");
+        assert_eq!(st.disconnect_label(), None);
+
+        st.apply(Line::Sessions {
+            sessions: vec![ActiveSession {
+                session_id: "s1".into(),
+                viewer_name: "Techniker".into(),
+            }],
+        });
+        assert_eq!(st.tooltip(), "Remvia – Bereit\nFernwartung aktiv: Techniker");
+        assert_eq!(st.disconnect_label().as_deref(), Some("Verbindung trennen (Techniker)"));
+
+        st.apply(Line::Sessions {
+            sessions: vec![
+                ActiveSession { session_id: "s1".into(), viewer_name: "A".into() },
+                ActiveSession { session_id: "s2".into(), viewer_name: "B".into() },
+            ],
+        });
+        assert_eq!(st.tooltip(), "Remvia – Bereit\n2 Fernwartungen aktiv");
+        assert_eq!(st.disconnect_label().as_deref(), Some("Alle Verbindungen trennen (2)"));
+
+        st.apply(Line::Sessions { sessions: vec![] });
+        assert_eq!(st.tooltip(), "Remvia – Bereit");
+        assert_eq!(st.disconnect_label(), None);
     }
 }

@@ -371,10 +371,17 @@ fn spawn_desktop(
 
     let mut otp = access.subscribe_otp();
     let mut cfg = access.subscribe_config();
+    let mut active_sessions = crate::session::subscribe_active();
     Some(tokio::spawn(async move {
         let mut update: Option<remvia_proto::UpdateInfo> = None;
         if let Some(w) = home.as_mut() {
-            init_home(w, &access, &otp, &owner, &online, update.as_ref()).await;
+            init_home(w, &access, &otp, &owner, &online, &active_sessions, update.as_ref()).await;
+        }
+        if let Some(t) = tray.as_mut() {
+            let active = active_sessions.borrow().clone();
+            if !active.is_empty() {
+                t.set_sessions(active).await;
+            }
         }
         loop {
             tokio::select! {
@@ -406,8 +413,17 @@ fn spawn_desktop(
                         w.set_config(ui_config(&access, o)).await;
                     }
                 }
+                Ok(()) = active_sessions.changed() => {
+                    let list = active_sessions.borrow_and_update().clone();
+                    if let Some(w) = home.as_mut() {
+                        w.set_sessions(list.clone()).await;
+                    }
+                    if let Some(t) = tray.as_mut() {
+                        t.set_sessions(list).await;
+                    }
+                }
                 _ = async { raise.as_ref().unwrap().notified().await }, if raise.is_some() => {
-                    show_home(&mut home, &device_id, &home_tx, &access, &otp, &owner, &online, update.as_ref()).await;
+                    show_home(&mut home, &device_id, &home_tx, &access, &otp, &owner, &online, &active_sessions, update.as_ref()).await;
                 }
                 Some((manual, res)) = upd_rx.recv() => {
                     let msg = match res {
@@ -439,7 +455,10 @@ fn spawn_desktop(
                 }
                 ev = tray_rx.recv(), if tray.is_some() => match ev {
                     Some(ui::UiEvent::Show) => {
-                        show_home(&mut home, &device_id, &home_tx, &access, &otp, &owner, &online, update.as_ref()).await;
+                        show_home(&mut home, &device_id, &home_tx, &access, &otp, &owner, &online, &active_sessions, update.as_ref()).await;
+                    }
+                    Some(ui::UiEvent::DisconnectSession(session_id)) => {
+                        crate::session::disconnect(&session_id);
                     }
                     Some(ui::UiEvent::Quit) if service_mode() => {
                         info!("Remvia läuft als Dienst und lässt sich nicht beenden");
@@ -458,6 +477,9 @@ fn spawn_desktop(
                 },
                 ev = home_rx.recv() => match ev {
                     Some(ui::UiEvent::NewOtp) => access.rotate_otp(),
+                    Some(ui::UiEvent::DisconnectSession(session_id)) => {
+                        crate::session::disconnect(&session_id);
+                    }
                     Some(ui::UiEvent::Request(req)) => {
                         let Some(w) = home.as_mut() else { continue };
                         let (ok, msg) = match handle_ui_request(&access, &outbox, req).await {
@@ -528,6 +550,7 @@ async fn init_home(
     otp: &watch::Receiver<Option<String>>,
     owner: &watch::Receiver<Option<String>>,
     online: &watch::Receiver<bool>,
+    active_sessions: &watch::Receiver<Vec<remvia_proto::ActiveSession>>,
     update: Option<&remvia_proto::UpdateInfo>,
 ) {
     let current = otp.borrow().clone();
@@ -538,6 +561,8 @@ async fn init_home(
     w.set_online(on).await;
     let o = owner.borrow().clone();
     w.set_config(ui_config(access, o)).await;
+    let sessions = active_sessions.borrow().clone();
+    w.set_sessions(sessions).await;
     if let Some(info) = update {
         w.set_update(info).await;
     }
@@ -553,6 +578,7 @@ async fn show_home(
     otp: &watch::Receiver<Option<String>>,
     owner: &watch::Receiver<Option<String>>,
     online: &watch::Receiver<bool>,
+    active_sessions: &watch::Receiver<Vec<remvia_proto::ActiveSession>>,
     update: Option<&remvia_proto::UpdateInfo>,
 ) {
     if let Some(w) = home.as_mut() {
@@ -561,7 +587,7 @@ async fn show_home(
     }
     *home = open_home(device_id, events);
     if let Some(w) = home.as_mut() {
-        init_home(w, access, otp, owner, online, update).await;
+        init_home(w, access, otp, owner, online, active_sessions, update).await;
     }
 }
 

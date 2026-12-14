@@ -7,7 +7,7 @@
 use std::{path::PathBuf, process::Stdio, time::Duration};
 
 use anyhow::{bail, Context, Result};
-use remvia_proto::{UiConfig, UiLine as Line, UpdateInfo};
+use remvia_proto::{ActiveSession, UiConfig, UiLine as Line, UpdateInfo};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, Command},
@@ -34,6 +34,8 @@ pub enum UiEvent {
     CheckUpdate,
     /// Hauptfenster: Update installiert, Agent neu starten.
     Restart,
+    /// Hauptfenster: aktive eingehende Sitzung trennen.
+    DisconnectSession(String),
     /// Fenster wurde geschlossen.
     Closed,
 }
@@ -74,6 +76,7 @@ pub(crate) fn parse_event(line: &str) -> Option<UiEvent> {
         Ok(Line::Quit) => Some(UiEvent::Quit),
         Ok(Line::CheckUpdate) => Some(UiEvent::CheckUpdate),
         Ok(Line::Restart) => Some(UiEvent::Restart),
+        Ok(Line::DisconnectSession { session_id }) => Some(UiEvent::DisconnectSession(session_id)),
         Ok(l @ (Line::GetConfig
         | Line::SetOptions { .. }
         | Line::SetPassword { .. }
@@ -265,6 +268,10 @@ impl Window {
 
     pub async fn set_config(&mut self, config: UiConfig) {
         self.send(&Line::Config(config)).await;
+    }
+
+    pub async fn set_sessions(&mut self, sessions: Vec<ActiveSession>) {
+        self.send(&Line::Sessions { sessions }).await;
     }
 
     /// Fenster in den Vordergrund holen.

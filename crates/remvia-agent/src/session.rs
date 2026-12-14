@@ -13,9 +13,10 @@
 //! Alle Ereignisse einer Sitzung laufen durch einen Akteur ([`Actor`]).
 
 use std::{
+    collections::BTreeMap,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -24,8 +25,8 @@ use anyhow::{anyhow, Context, Result};
 use bytes::BytesMut;
 use remvia_core::relay::{kind, KeyPair, Opener, Role};
 use remvia_proto::{
-    sdp_fingerprint, AgentControl, AgentToServer, FileMessage, IceCandidate, IceServer, InputEvent,
-    SessionId, ViewerControl, CONTROL_CHANNEL, FILE_CHANNEL, INPUT_CHANNEL,
+    sdp_fingerprint, ActiveSession, AgentControl, AgentToServer, FileMessage, IceCandidate,
+    IceServer, InputEvent, SessionId, ViewerControl, CONTROL_CHANNEL, FILE_CHANNEL, INPUT_CHANNEL,
 };
 use rtc::interceptor::Registry;
 use rtc::media_stream::MediaStreamTrack;
@@ -38,7 +39,7 @@ use rtc::rtp_transceiver::rtp_sender::{
     RTCPFeedback, RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters,
     RTCRtpEncodingParameters, RtpCodecKind,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
@@ -579,6 +580,7 @@ impl Actor {
     }
 
     async fn cleanup(&mut self) {
+        unregister_active(&self.id);
         self.cancel_confirm();
         self.pipeline = None;
         self.clipboard = None;
@@ -863,6 +865,13 @@ impl Actor {
         if opens_window_on_start(method) {
             self.open_window();
         }
+        register_active(
+            ActiveSession {
+                session_id: self.id.clone(),
+                viewer_name: self.viewer_name.clone(),
+            },
+            self.events.clone(),
+        );
     }
 
     fn open_window(&mut self) {
@@ -897,7 +906,13 @@ impl Actor {
                 self.end("Am Gerät beendet").await;
             }
             UiEvent::Closed => self.window = None,
-            UiEvent::NewOtp | UiEvent::Request(_) | UiEvent::Show | UiEvent::Quit | UiEvent::CheckUpdate | UiEvent::Restart => {}
+            UiEvent::NewOtp
+            | UiEvent::Request(_)
+            | UiEvent::Show
+            | UiEvent::Quit
+            | UiEvent::CheckUpdate
+            | UiEvent::Restart
+            | UiEvent::DisconnectSession(_) => {}
         }
     }
 
@@ -1017,6 +1032,69 @@ impl Actor {
     }
 }
 
+impl Drop for Actor {
+    fn drop(&mut self) {
+        unregister_active(&self.id);
+    }
+}
+
+struct ActiveRegistry {
+    entries: Mutex<BTreeMap<SessionId, (ActiveSession, mpsc::UnboundedSender<Ev>)>>,
+    watch: watch::Sender<Vec<ActiveSession>>,
+}
+
+fn active_registry() -> &'static ActiveRegistry {
+    static REG: OnceLock<ActiveRegistry> = OnceLock::new();
+    REG.get_or_init(|| {
+        let (watch, _) = watch::channel(Vec::new());
+        ActiveRegistry {
+            entries: Mutex::new(BTreeMap::new()),
+            watch,
+        }
+    })
+}
+
+fn register_active(info: ActiveSession, tx: mpsc::UnboundedSender<Ev>) {
+    let reg = active_registry();
+    let list = {
+        let mut map = reg.entries.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(info.session_id.clone(), (info, tx));
+        map.values().map(|(s, _)| s.clone()).collect()
+    };
+    reg.watch.send_replace(list);
+}
+
+fn unregister_active(session_id: &str) {
+    let reg = active_registry();
+    let list = {
+        let mut map = reg.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if map.remove(session_id).is_none() {
+            return;
+        }
+        map.values().map(|(s, _)| s.clone()).collect()
+    };
+    reg.watch.send_replace(list);
+}
+
+/// Beobachtet alle aktuell angemeldeten Sitzungen (WebRTC, Relay und LAN).
+pub fn subscribe_active() -> watch::Receiver<Vec<ActiveSession>> {
+    active_registry().watch.subscribe()
+}
+
+/// Trennt eine aktive Sitzung vom Gerät aus (wie „Sitzung beenden“).
+pub fn disconnect(session_id: &str) -> bool {
+    let reg = active_registry();
+    let tx = {
+        let map = reg.entries.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(session_id).map(|(_, tx)| tx.clone())
+    };
+    if let Some(tx) = tx {
+        tx.send(Ev::Ui(UiEvent::EndSession)).is_ok()
+    } else {
+        false
+    }
+}
+
 fn files_disabled() -> AgentControl {
     AgentControl::Error {
         message: "Dateiübertragung ist auf diesem Gerät deaktiviert".into(),
@@ -1038,5 +1116,28 @@ mod tests {
         assert!(!opens_window_on_start(Method::Password));
         assert!(opens_window_on_start(Method::OneTime));
         assert!(opens_window_on_start(Method::Confirmed));
+    }
+
+    #[test]
+    fn active_session_can_be_disconnected_and_unregistered() {
+        let id = "test-disconnect-session".to_string();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let watch = subscribe_active();
+
+        register_active(
+            ActiveSession {
+                session_id: id.clone(),
+                viewer_name: "Alice".into(),
+            },
+            tx,
+        );
+        assert!(watch.borrow().iter().any(|s| s.session_id == id && s.viewer_name == "Alice"));
+
+        assert!(disconnect(&id));
+        assert!(matches!(rx.try_recv(), Ok(Ev::Ui(UiEvent::EndSession))));
+
+        unregister_active(&id);
+        assert!(!watch.borrow().iter().any(|s| s.session_id == id));
+        assert!(!disconnect(&id));
     }
 }
