@@ -73,52 +73,63 @@ fn layout_of_monitors(monitors: &[Monitor]) -> Layout {
     Layout::new(&list)
 }
 
-/// Ein PipeWire-Thread, der Bilder mit seinem Index (`tag`) liefert.
-struct PwStream {
-    stop: Arc<AtomicBool>,
+/// Befehl an den gemeinsamen PipeWire-Thread.
+enum PwCmd {
+    /// Streams auf die angegebenen `(tag, node_id)`-Paare umschalten.
+    Select { gen: u64, nodes: Vec<(usize, u32)> },
+    Stop,
+}
+
+/// Ein einzelner PipeWire-Thread mit genau einer `Core`-Verbindung auf dem
+/// Portal-Dateideskriptor. Alle aktiven Monitor-Streams teilen sich diese
+/// Verbindung (Klonen des Sockets per `dup()` würde das PipeWire-Protokoll
+/// korrumpieren).
+struct PwClient {
+    cmd_tx: mpsc::Sender<PwCmd>,
     thread: Option<JoinHandle<()>>,
 }
 
-impl PwStream {
-    fn start(tag: usize, node_id: u32, fd: OwnedFd, fps: u32, tx: SyncSender<(usize, RawFrame)>) -> Result<Self> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop2 = stop.clone();
+impl PwClient {
+    fn start(fd: OwnedFd, fps: u32, tx: SyncSender<(u64, usize, RawFrame)>) -> Result<Self> {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
         let thread = std::thread::Builder::new()
-            .name(format!("remvia-pipewire-{tag}"))
+            .name("remvia-pipewire".into())
             .spawn(move || {
-                if let Err(e) = pipewire_thread(tag, node_id, fd, fps, tx, &stop2) {
+                if let Err(e) = pipewire_thread(fd, fps, cmd_rx, tx, ready_tx) {
                     warn!("PipeWire: {e:#}");
                 }
             })?;
-        Ok(Self { stop, thread: Some(thread) })
+        ready_rx
+            .recv()
+            .map_err(|_| anyhow!("PipeWire-Thread unerwartet beendet"))??;
+        Ok(Self { cmd_tx, thread: Some(thread) })
+    }
+
+    fn select(&self, gen: u64, nodes: Vec<(usize, u32)>) -> Result<()> {
+        self.cmd_tx
+            .send(PwCmd::Select { gen, nodes })
+            .map_err(|_| anyhow!("PipeWire-Thread beendet"))
     }
 }
 
-impl Drop for PwStream {
+impl Drop for PwClient {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.cmd_tx.send(PwCmd::Stop);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
     }
 }
 
-/// Laufende Aufnahme: ein Bildschirm oder alle zusammengesetzt.
-struct Running {
-    frames: Receiver<(usize, RawFrame)>,
-    /// Hält die Threads am Leben.
-    _streams: Vec<PwStream>,
-    /// Nur bei „alle“.
-    canvas: Option<Canvas>,
-}
-
 pub struct PortalCapture {
     monitors: Vec<Monitor>,
     /// Index des übertragenen Bildschirms oder [`ALL_MONITORS`].
     current: Arc<AtomicUsize>,
-    fd: OwnedFd,
-    fps: u32,
-    running: Option<Running>,
+    generation: u64,
+    frames: Receiver<(u64, usize, RawFrame)>,
+    canvas: Option<Canvas>,
+    pw: Option<PwClient>,
     portal_stop: Option<oneshot::Sender<()>>,
     portal_thread: Option<JoinHandle<()>>,
 }
@@ -141,12 +152,16 @@ impl PortalCapture {
             .map_err(|_| anyhow!("Portal-Thread unerwartet beendet"))??;
         info!("Freigabe erteilt: {} Bildschirm(e)", monitors.len());
 
+        let (tx, frames) = mpsc::sync_channel(2 * monitors.len().max(1));
+        let pw = PwClient::start(fd, fps, tx)?;
+
         let mut cap = Self {
             monitors,
             current,
-            fd,
-            fps,
-            running: None,
+            generation: 0,
+            frames,
+            canvas: None,
+            pw: Some(pw),
             portal_stop: Some(portal_stop),
             portal_thread: Some(portal_thread),
         };
@@ -155,21 +170,18 @@ impl PortalCapture {
     }
 
     fn start(&mut self, index: usize) -> Result<()> {
-        self.running = None; // alte Threads zuerst beenden
-        let (tx, frames) = mpsc::sync_channel(2 * self.monitors.len().max(1));
-        let (streams, canvas) = if index == ALL_MONITORS as usize {
-            let streams = self
-                .monitors
-                .iter()
-                .enumerate()
-                .map(|(i, m)| PwStream::start(i, m.node_id, self.fd.try_clone()?, self.fps, tx.clone()))
-                .collect::<Result<Vec<_>>>()?;
-            (streams, Some(Canvas::new(layout_of_monitors(&self.monitors))))
+        let Some(pw) = &self.pw else { bail!("kein PipeWire-Client") };
+        self.generation += 1;
+        while self.frames.try_recv().is_ok() {}
+        let (nodes, canvas) = if index == ALL_MONITORS as usize {
+            let nodes = self.monitors.iter().enumerate().map(|(i, m)| (i, m.node_id)).collect();
+            (nodes, Some(Canvas::new(layout_of_monitors(&self.monitors))))
         } else {
             let m = &self.monitors[index];
-            (vec![PwStream::start(index, m.node_id, self.fd.try_clone()?, self.fps, tx)?], None)
+            (vec![(index, m.node_id)], None)
         };
-        self.running = Some(Running { frames, _streams: streams, canvas });
+        pw.select(self.generation, nodes)?;
+        self.canvas = canvas;
         self.current.store(index, Ordering::Relaxed);
         Ok(())
     }
@@ -177,17 +189,23 @@ impl PortalCapture {
 
 impl ScreenCapture for PortalCapture {
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<RawFrame>> {
-        let Some(run) = &mut self.running else { bail!("kein Stream") };
-        let first = match run.frames.recv_timeout(timeout) {
-            Ok(f) => f,
-            Err(RecvTimeoutError::Timeout) => return Ok(None),
-            Err(RecvTimeoutError::Disconnected) => bail!("PipeWire-Stream beendet"),
+        let deadline = std::time::Instant::now() + timeout;
+        let first = loop {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            match self.frames.recv_timeout(rem) {
+                Ok((gen, tag, frame)) if gen == self.generation => break (tag, frame),
+                Ok(_) => continue, // veraltetes Bild vor Monitorwechsel verwerfen
+                Err(RecvTimeoutError::Timeout) => return Ok(None),
+                Err(RecvTimeoutError::Disconnected) => bail!("PipeWire-Stream beendet"),
+            }
         };
-        let Some(canvas) = &mut run.canvas else { return Ok(Some(first.1)) };
+        let Some(canvas) = &mut self.canvas else { return Ok(Some(first.1)) };
         // Alle bereits vorliegenden Bilder einzeichnen, dann einmal ausgeben.
         canvas.draw(first.0, &first.1);
-        while let Ok((i, f)) = run.frames.try_recv() {
-            canvas.draw(i, &f);
+        while let Ok((gen, i, f)) = self.frames.try_recv() {
+            if gen == self.generation {
+                canvas.draw(i, &f);
+            }
         }
         Ok(Some(canvas.frame()))
     }
@@ -237,7 +255,7 @@ impl ScreenCapture for PortalCapture {
 
 impl Drop for PortalCapture {
     fn drop(&mut self) {
-        self.running = None;
+        self.pw = None;
         if let Some(tx) = self.portal_stop.take() {
             let _ = tx.send(());
         }
@@ -671,10 +689,22 @@ fn key_state(down: bool) -> KeyState {
 // ------------------------------------------------------------------ PipeWire
 
 struct StreamData {
+    gen: u64,
     tag: usize,
     format: VideoInfoRaw,
-    tx: SyncSender<(usize, RawFrame)>,
-    failed: Arc<AtomicBool>,
+    tx: SyncSender<(u64, usize, RawFrame)>,
+    disconnected: Arc<AtomicBool>,
+}
+
+struct ActiveStream {
+    stream: pw::stream::Stream,
+    _listener: pw::stream::StreamListener<StreamData>,
+}
+
+impl Drop for ActiveStream {
+    fn drop(&mut self) {
+        let _ = self.stream.disconnect();
+    }
 }
 
 fn layout_of(format: VideoFormat) -> Option<PixelLayout> {
@@ -687,21 +717,17 @@ fn layout_of(format: VideoFormat) -> Option<PixelLayout> {
     }
 }
 
-fn pipewire_thread(
+fn open_stream(
+    core: &pw::core::Core,
+    gen: u64,
     tag: usize,
     node_id: u32,
-    fd: OwnedFd,
     fps: u32,
-    tx: SyncSender<(usize, RawFrame)>,
-    stop: &AtomicBool,
-) -> Result<()> {
-    pw::init();
-    let mainloop = pw::main_loop::MainLoop::new(None)?;
-    let context = pw::context::Context::new(&mainloop)?;
-    let core = context.connect_fd(fd, None)?;
-
+    tx: SyncSender<(u64, usize, RawFrame)>,
+    disconnected: Arc<AtomicBool>,
+) -> Result<ActiveStream> {
     let stream = pw::stream::Stream::new(
-        &core,
+        core,
         "remvia-agent",
         properties! {
             *pw::keys::MEDIA_TYPE => "Video",
@@ -710,21 +736,20 @@ fn pipewire_thread(
         },
     )?;
 
-    let failed = Arc::new(AtomicBool::new(false));
     let data = StreamData {
+        gen,
         tag,
         format: Default::default(),
         tx,
-        failed: failed.clone(),
+        disconnected,
     };
 
-    let _listener = stream
+    let listener = stream
         .add_local_listener_with_user_data(data)
         .state_changed(|_, data, _old, new| {
-            debug!("PipeWire-Stream: {new:?}");
+            debug!("PipeWire-Stream {}: {new:?}", data.tag);
             if let StreamState::Error(e) = new {
-                warn!("PipeWire-Fehler: {e}");
-                data.failed.store(true, Ordering::Relaxed);
+                warn!("PipeWire-Fehler (Stream {}): {e}", data.tag);
             }
         })
         .param_changed(|_, data, id, param| {
@@ -742,7 +767,8 @@ fn pipewire_thread(
             if data.format.parse(param).is_ok() {
                 let size = data.format.size();
                 info!(
-                    "PipeWire-Format: {:?} {}x{}",
+                    "PipeWire-Format (Stream {}): {:?} {}x{}",
+                    data.tag,
                     data.format.format(),
                     size.width,
                     size.height
@@ -790,9 +816,9 @@ fn pipewire_thread(
                 stride,
                 layout,
             };
-            match data.tx.try_send((data.tag, frame)) {
+            match data.tx.try_send((data.gen, data.tag, frame)) {
                 Ok(()) | Err(TrySendError::Full(_)) => {}
-                Err(TrySendError::Disconnected(_)) => data.failed.store(true, Ordering::Relaxed),
+                Err(TrySendError::Disconnected(_)) => data.disconnected.store(true, Ordering::Relaxed),
             }
         })
         .register()?;
@@ -850,11 +876,65 @@ fn pipewire_thread(
         &mut params,
     )?;
 
+    Ok(ActiveStream { stream, _listener: listener })
+}
+
+fn pipewire_thread(
+    fd: OwnedFd,
+    fps: u32,
+    cmd_rx: Receiver<PwCmd>,
+    tx: SyncSender<(u64, usize, RawFrame)>,
+    ready_tx: SyncSender<Result<()>>,
+) -> Result<()> {
+    pw::init();
+    let init = (|| -> Result<_> {
+        let mainloop = pw::main_loop::MainLoop::new(None)?;
+        let context = pw::context::Context::new(&mainloop)?;
+        let core = context.connect_fd(fd, None)?;
+        Ok((mainloop, context, core))
+    })();
+    let (mainloop, _context, core) = match init {
+        Ok(v) => {
+            let _ = ready_tx.send(Ok(()));
+            v
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            let _ = ready_tx.send(Err(anyhow!("{msg}")));
+            return Err(anyhow!("{msg}"));
+        }
+    };
+
+    let disconnected = Arc::new(AtomicBool::new(false));
+    let mut active: Vec<ActiveStream> = Vec::new();
     let pw_loop = mainloop.loop_();
-    while !stop.load(Ordering::Relaxed) && !failed.load(Ordering::Relaxed) {
-        pw_loop.iterate(Duration::from_millis(50));
+
+    loop {
+        let mut stop = false;
+        loop {
+            match cmd_rx.try_recv() {
+                Ok(PwCmd::Select { gen, nodes }) => {
+                    active.clear();
+                    for (tag, node_id) in nodes {
+                        match open_stream(&core, gen, tag, node_id, fps, tx.clone(), disconnected.clone()) {
+                            Ok(s) => active.push(s),
+                            Err(e) => warn!("PipeWire-Stream {tag} (Knoten {node_id}): {e:#}"),
+                        }
+                    }
+                }
+                Ok(PwCmd::Stop) | Err(mpsc::TryRecvError::Disconnected) => {
+                    stop = true;
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+            }
+        }
+        if stop || disconnected.load(Ordering::Relaxed) {
+            break;
+        }
+        pw_loop.iterate(Duration::from_millis(20));
     }
-    let _ = stream.disconnect();
+    active.clear();
     Ok(())
 }
 
