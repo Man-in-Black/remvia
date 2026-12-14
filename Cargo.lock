@@ -5344,7 +5344,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "remvia-agent"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -5388,7 +5388,7 @@ dependencies = [
 
 [[package]]
 name = "remvia-android"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -5407,7 +5407,7 @@ dependencies = [
 
 [[package]]
 name = "remvia-client"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5428,7 +5428,7 @@ dependencies = [
 
 [[package]]
 name = "remvia-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -5446,7 +5446,7 @@ dependencies = [
 
 [[package]]
 name = "remvia-input"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "core-foundation 0.9.4",
  "core-graphics",
@@ -5457,7 +5457,7 @@ dependencies = [
 
 [[package]]
 name = "remvia-proto"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -5465,7 +5465,7 @@ dependencies = [
 
 [[package]]
 name = "remvia-server"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "argon2",
@@ -5498,7 +5498,7 @@ dependencies = [
 
 [[package]]
 name = "remvia-ui"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -5522,7 +5522,7 @@ dependencies = [
 
 [[package]]
 name = "remvia-win"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "tokio",
