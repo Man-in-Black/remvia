@@ -354,7 +354,6 @@ spielen.
 ## Mitwirkende
 
 - **Sascha Jelinek** ([Man-in-Black](https://github.com/Man-in-Black)) – Autor & Maintainer
-- **Claude** (Anthropic) – Co-Autor
 - **Antigravity** (Google DeepMind) – Co-Autor
 
 ## Lizenz
