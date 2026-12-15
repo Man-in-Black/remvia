@@ -56,6 +56,7 @@ struct Opt {
     close_to_tray: Option<bool>,
     start_minimized: Option<bool>,
     auto_update: Option<bool>,
+    autostart: Option<bool>,
 }
 
 fn set_options(o: Opt) {
@@ -68,6 +69,7 @@ fn set_options(o: Opt) {
         close_to_tray: o.close_to_tray,
         start_minimized: o.start_minimized,
         auto_update: o.auto_update,
+        autostart: o.autostart,
     });
 }
 
@@ -756,6 +758,18 @@ impl Home {
             if theme::setting(ui, &mut tray, "Beim Schließen in den Infobereich minimieren", "Das Fenster (X) schließt nur die Ansicht; Remvia bleibt für Techniker erreichbar. Öffnen und Beenden über das Symbol im Infobereich.") {
                 set_options(Opt { close_to_tray: Some(tray), ..Default::default() });
             }
+            theme::divider(ui);
+            let mut autostart = c.autostart;
+            let autostart_hint = if c.autostart_by_service {
+                "Remvia läuft als Windows-Dienst und startet bereits automatisch mit dem System."
+            } else {
+                "Startet Remvia automatisch beim Anmelden am System."
+            };
+            ui.add_enabled_ui(!c.autostart_by_service, |ui| {
+                if theme::setting(ui, &mut autostart, "Bei der Anmeldung automatisch starten", autostart_hint) {
+                    set_options(Opt { autostart: Some(autostart), ..Default::default() });
+                }
+            });
             theme::divider(ui);
             let mut min = c.start_minimized;
             if theme::setting(ui, &mut min, "Minimiert starten", "Beim Start (z. B. bei der Anmeldung) nur das Symbol im Infobereich anzeigen.") {

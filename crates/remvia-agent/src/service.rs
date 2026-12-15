@@ -218,6 +218,7 @@ pub fn has_display() -> bool {
 
 fn ui_config(access: &Access, owner: Option<String>) -> remvia_proto::UiConfig {
     let c = access.config();
+    let by_service = service_mode();
     remvia_proto::UiConfig {
         device_id: c.device_id.clone(),
         server: c.server.clone().unwrap_or_else(|| DEFAULT_SERVER.to_string()),
@@ -226,7 +227,7 @@ fn ui_config(access: &Access, owner: Option<String>) -> remvia_proto::UiConfig {
         clipboard: c.allow_clipboard,
         files: c.allow_files,
         upload_dir: match &c.upload_dir {
-            None if service_mode() => r"Downloads\Remvia des angemeldeten Benutzers".to_string(),
+            None if by_service => r"Downloads\Remvia des angemeldeten Benutzers".to_string(),
             _ => c.upload_dir().display().to_string(),
         },
         lan: c.lan_enabled,
@@ -234,6 +235,8 @@ fn ui_config(access: &Access, owner: Option<String>) -> remvia_proto::UiConfig {
         close_to_tray: c.close_to_tray,
         start_minimized: c.start_minimized,
         auto_update: c.auto_update,
+        autostart: by_service || crate::autostart::is_enabled(),
+        autostart_by_service: by_service,
     }
 }
 
@@ -637,7 +640,13 @@ async fn handle_ui_request(
     }
     Ok(Some(match req {
         UiLine::GetConfig => return Ok(None),
-        UiLine::SetOptions { confirm, clipboard, files, upload_dir, lan, close_to_tray, start_minimized, auto_update } => {
+        UiLine::SetOptions { confirm, clipboard, files, upload_dir, lan, close_to_tray, start_minimized, auto_update, autostart } => {
+            if let Some(v) = autostart {
+                if service_mode() {
+                    bail!("Im Dienstmodus startet Windows Remvia bereits automatisch");
+                }
+                crate::autostart::set_enabled(v)?;
+            }
             let upload_dir = match upload_dir.map(|d| d.trim().to_string()) {
                 Some(d) if d.is_empty() => Some(None),
                 Some(d) => {

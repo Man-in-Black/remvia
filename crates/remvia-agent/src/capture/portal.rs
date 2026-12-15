@@ -18,7 +18,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
-        Arc,
+        Arc, Mutex,
     },
     thread::JoinHandle,
     time::Duration,
@@ -51,6 +51,7 @@ use tracing::{debug, info, warn};
 
 use super::{
     composite::{Canvas, Layout},
+    kscreen::{self, KScreenManager},
     InputQueue, InputReceiver, RawFrame, ScreenCapture,
 };
 use crate::{
@@ -122,62 +123,150 @@ impl Drop for PwClient {
     }
 }
 
+struct StartedPortal {
+    pw: PwClient,
+    frames: Receiver<(u64, usize, RawFrame)>,
+    stop: oneshot::Sender<()>,
+    thread: JoinHandle<()>,
+}
+
+/// Modus der Portal-Sitzung (physische Monitore oder temporäres virtuelles Display).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortalMode {
+    Normal,
+    VirtualOnly,
+}
+
 pub struct PortalCapture {
-    monitors: Vec<Monitor>,
+    monitors: Arc<Mutex<Vec<Monitor>>>,
     /// Index des übertragenen Bildschirms oder [`ALL_MONITORS`].
     current: Arc<AtomicUsize>,
     generation: u64,
+    fps: u32,
+    control: bool,
+    input: Arc<tokio::sync::Mutex<InputQueue>>,
     frames: Receiver<(u64, usize, RawFrame)>,
     canvas: Option<Canvas>,
     pw: Option<PwClient>,
     portal_stop: Option<oneshot::Sender<()>>,
     portal_thread: Option<JoinHandle<()>>,
+    mode: PortalMode,
+    kscreen: KScreenManager,
+    can_resize: bool,
 }
 
 impl PortalCapture {
     /// `control`: Fernsteuerung anfragen (RemoteDesktop) statt nur Ansehen.
     pub fn open(fps: u32, input: InputReceiver, control: bool) -> Result<Self> {
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(Vec<Monitor>, OwnedFd)>>(1);
-        let (portal_stop, stop_rx) = oneshot::channel();
+        let input = Arc::new(tokio::sync::Mutex::new(InputQueue::new(input)));
+        let monitors = Arc::new(Mutex::new(Vec::new()));
         let current = Arc::new(AtomicUsize::new(0));
+        let can_resize = kscreen::is_available();
 
-        let cur = current.clone();
-        let portal_thread = std::thread::Builder::new()
-            .name("remvia-portal".into())
-            .spawn(move || portal_thread(control, ready_tx, stop_rx, input, cur))?;
-
-        // Wartet ohne Zeitlimit: Der Benutzer muss die Freigabe bestätigen.
-        let (monitors, fd) = ready_rx
-            .recv()
-            .map_err(|_| anyhow!("Portal-Thread unerwartet beendet"))??;
-        info!("Freigabe erteilt: {} Bildschirm(e)", monitors.len());
-
-        let (tx, frames) = mpsc::sync_channel(2 * monitors.len().max(1));
-        let pw = PwClient::start(fd, fps, tx)?;
+        let started = Self::start_portal_session(
+            PortalMode::Normal,
+            fps,
+            control,
+            input.clone(),
+            monitors.clone(),
+            current.clone(),
+        )?;
 
         let mut cap = Self {
             monitors,
             current,
             generation: 0,
-            frames,
+            fps,
+            control,
+            input,
+            frames: started.frames,
             canvas: None,
-            pw: Some(pw),
-            portal_stop: Some(portal_stop),
-            portal_thread: Some(portal_thread),
+            pw: Some(started.pw),
+            portal_stop: Some(started.stop),
+            portal_thread: Some(started.thread),
+            mode: PortalMode::Normal,
+            kscreen: KScreenManager::default(),
+            can_resize,
         };
         cap.start(0)?;
         Ok(cap)
     }
 
+    fn start_portal_session(
+        mode: PortalMode,
+        fps: u32,
+        control: bool,
+        input: Arc<tokio::sync::Mutex<InputQueue>>,
+        shared_monitors: Arc<Mutex<Vec<Monitor>>>,
+        current: Arc<AtomicUsize>,
+    ) -> Result<StartedPortal> {
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(Vec<Monitor>, OwnedFd)>>(1);
+        let (portal_stop, stop_rx) = oneshot::channel();
+
+        let mon_clone = shared_monitors.clone();
+        let cur = current.clone();
+        let portal_thread = std::thread::Builder::new()
+            .name("remvia-portal".into())
+            .spawn(move || portal_thread(mode, control, ready_tx, stop_rx, input, mon_clone, cur))?;
+
+        // Wartet ohne Zeitlimit: Der Benutzer muss die Freigabe bestätigen.
+        let (mon_list, fd) = ready_rx
+            .recv()
+            .map_err(|_| anyhow!("Portal-Thread unerwartet beendet"))??;
+        info!("Freigabe erteilt ({mode:?}): {} Bildschirm(e)", mon_list.len());
+        let count = mon_list.len();
+        *shared_monitors.lock().unwrap() = mon_list;
+
+        let (tx, frames) = mpsc::sync_channel(2 * count.max(1));
+        let pw = PwClient::start(fd, fps, tx)?;
+        Ok(StartedPortal {
+            pw,
+            frames,
+            stop: portal_stop,
+            thread: portal_thread,
+        })
+    }
+
+    fn switch_mode(&mut self, mode: PortalMode) -> Result<()> {
+        if self.mode == mode {
+            return Ok(());
+        }
+        // Laufende PipeWire- und Portal-Sitzung sauber schließen, bevor eine
+        // neue gestartet wird (gibt auch das Input-Lock wieder frei).
+        self.pw = None;
+        if let Some(tx) = self.portal_stop.take() {
+            let _ = tx.send(());
+        }
+        if let Some(t) = self.portal_thread.take() {
+            let _ = t.join();
+        }
+        let started = Self::start_portal_session(
+            mode,
+            self.fps,
+            self.control,
+            self.input.clone(),
+            self.monitors.clone(),
+            self.current.clone(),
+        )?;
+        self.pw = Some(started.pw);
+        self.frames = started.frames;
+        self.portal_stop = Some(started.stop);
+        self.portal_thread = Some(started.thread);
+        self.mode = mode;
+        self.start(0)?;
+        Ok(())
+    }
+
     fn start(&mut self, index: usize) -> Result<()> {
         let Some(pw) = &self.pw else { bail!("kein PipeWire-Client") };
+        let monitors = self.monitors.lock().unwrap().clone();
         self.generation += 1;
         while self.frames.try_recv().is_ok() {}
         let (nodes, canvas) = if index == ALL_MONITORS as usize {
-            let nodes = self.monitors.iter().enumerate().map(|(i, m)| (i, m.node_id)).collect();
-            (nodes, Some(Canvas::new(layout_of_monitors(&self.monitors))))
+            let nodes = monitors.iter().enumerate().map(|(i, m)| (i, m.node_id)).collect();
+            (nodes, Some(Canvas::new(layout_of_monitors(&monitors))))
         } else {
-            let m = &self.monitors[index];
+            let m = &monitors[index];
             (vec![(index, m.node_id)], None)
         };
         pw.select(self.generation, nodes)?;
@@ -211,16 +300,22 @@ impl ScreenCapture for PortalCapture {
     }
 
     fn monitors(&self) -> Vec<MonitorInfo> {
-        let layout = layout_of_monitors(&self.monitors);
-        self.monitors
+        let monitors = self.monitors.lock().unwrap();
+        let layout = layout_of_monitors(&monitors);
+        monitors
             .iter()
             .zip(&layout.rects)
             .enumerate()
             .map(|(i, (m, r))| {
                 let (w, h) = m.size.unwrap_or((0.0, 0.0));
+                let name = if self.mode == PortalMode::VirtualOnly {
+                    format!("Virtuelles Display {}", i + 1)
+                } else {
+                    format!("Bildschirm {}", i + 1)
+                };
                 MonitorInfo {
                     index: i as u32,
-                    name: format!("Bildschirm {}", i + 1),
+                    name,
                     width: w as u32,
                     height: h as u32,
                     x: r.x as i32,
@@ -236,25 +331,82 @@ impl ScreenCapture for PortalCapture {
     }
 
     fn select_monitor(&mut self, index: u32) -> Result<()> {
+        let len = self.monitors.lock().unwrap().len();
         if index == ALL_MONITORS {
-            if self.monitors.len() < 2 {
+            if len < 2 {
                 bail!("Nur ein Bildschirm freigegeben");
             }
             self.start(ALL_MONITORS as usize)?;
-            info!("Übertrage alle {} Bildschirme", self.monitors.len());
+            info!("Übertrage alle {len} Bildschirme");
             return Ok(());
         }
-        if self.monitors.get(index as usize).is_none() {
+        if index as usize >= len {
             bail!("Bildschirm {index} gibt es nicht");
         }
         self.start(index as usize)?;
         info!("Wechsel zu Bildschirm {}", index + 1);
         Ok(())
     }
+
+    fn supports_resolution_change(&self) -> bool {
+        self.can_resize
+    }
+
+    fn set_resolution(&mut self, width: u32, height: u32, virtual_display: bool) -> Result<()> {
+        if !self.can_resize {
+            bail!("Auflösungswechsel benötigt KDE Plasma (kscreen-doctor)");
+        }
+        // 0×0 → Originalauflösung wiederherstellen und ggf. virtuelles Display schließen.
+        if width == 0 || height == 0 {
+            self.kscreen.restore_all();
+            if self.mode == PortalMode::VirtualOnly {
+                self.switch_mode(PortalMode::Normal)?;
+            } else if let Ok(cfg) = kscreen::query() {
+                let mut mons = self.monitors.lock().unwrap();
+                for m in mons.iter_mut() {
+                    if let Some(o) = kscreen::match_output(&cfg.outputs, m.position, m.size, false) {
+                        m.size = Some((
+                            o.size.width as f64 / o.scale.max(0.1),
+                            o.size.height as f64 / o.scale.max(0.1),
+                        ));
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        if virtual_display && self.mode != PortalMode::VirtualOnly {
+            self.switch_mode(PortalMode::VirtualOnly)?;
+            // KWin einen Moment geben, den neuen virtuellen Ausgang in KScreen zu registrieren.
+            std::thread::sleep(Duration::from_millis(350));
+        }
+
+        let cur = self.current.load(Ordering::Relaxed);
+        let idx = if cur == ALL_MONITORS as usize { 0 } else { cur };
+        let (pos, size) = {
+            let mons = self.monitors.lock().unwrap();
+            mons.get(idx)
+                .map(|m| (m.position, m.size))
+                .unwrap_or((None, None))
+        };
+        let prefer_virtual = virtual_display || self.mode == PortalMode::VirtualOnly;
+        self.kscreen
+            .set_resolution(pos, size, prefer_virtual, width, height)?;
+
+        // Logische Größe für Maus-Koordinaten (Injector) sofort nachziehen.
+        {
+            let mut mons = self.monitors.lock().unwrap();
+            if let Some(m) = mons.get_mut(idx) {
+                m.size = Some((width as f64, height as f64));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Drop for PortalCapture {
     fn drop(&mut self) {
+        self.kscreen.restore_all();
         self.pw = None;
         if let Some(tx) = self.portal_stop.take() {
             let _ = tx.send(());
@@ -305,7 +457,6 @@ enum PortalSession {
     Control {
         rd: RemoteDesktop,
         session: Session<RemoteDesktop>,
-        streams: Vec<Stream>,
     },
     /// Nur ansehen.
     View { session: Session<Screencast> },
@@ -349,10 +500,12 @@ fn portal_runtime() -> Result<&'static tokio::runtime::Runtime> {
 }
 
 fn portal_thread(
+    mode: PortalMode,
     control: bool,
     ready: SyncSender<Result<(Vec<Monitor>, OwnedFd)>>,
     stop_rx: oneshot::Receiver<()>,
-    input: InputReceiver,
+    input: Arc<tokio::sync::Mutex<InputQueue>>,
+    shared_monitors: Arc<Mutex<Vec<Monitor>>>,
     current: Arc<AtomicUsize>,
 ) {
     let rt = match portal_runtime() {
@@ -364,21 +517,24 @@ fn portal_thread(
     };
 
     rt.block_on(async move {
-        let token = load_token(control);
+        let use_token = mode == PortalMode::Normal;
+        let token = if use_token { load_token(control) } else { None };
         if token.is_some() {
             info!("Verwende gespeicherte Freigabe (Restore-Token)");
+        } else if mode == PortalMode::VirtualOnly {
+            info!("Fordere virtuelles Display über xdg-desktop-portal an …");
         } else if control {
             info!("Warte auf Bestätigung der Fernsteuerung am Gerät …");
         } else {
             info!("Warte auf Bestätigung der Bildschirmfreigabe am Gerät …");
         }
 
-        let mut result = negotiate(control, token.as_deref()).await;
+        let mut result = negotiate(mode, control, token.as_deref()).await;
         if let (Err(e), Some(_)) = (&result, &token) {
             // Token ungültig (z. B. Monitor gewechselt) → ohne Token erneut.
             warn!("Gespeicherte Freigabe ungültig ({e:#}), frage neu an");
             save_token(control, None);
-            result = negotiate(control, None).await;
+            result = negotiate(mode, control, None).await;
         }
         let neg = match result {
             Ok(n) => n,
@@ -387,19 +543,20 @@ fn portal_thread(
                 return;
             }
         };
-        save_token(control, neg.token.as_deref());
+        if use_token {
+            save_token(control, neg.token.as_deref());
+        }
         let _ = ready.send(Ok((neg.monitors, neg.fd)));
 
         let session = neg.session;
         match &session {
-            PortalSession::Control { rd, session, streams } => {
-                let mut injector = Injector::new(rd, session, to_monitors(streams), current);
+            PortalSession::Control { rd, session, .. } => {
+                let mut injector = Injector::new(rd, session, shared_monitors, current);
                 injector.run(input, stop_rx).await;
                 injector.release_all().await;
                 let _ = session.close().await;
             }
             PortalSession::View { session } => {
-                drop(input);
                 let _ = stop_rx.await;
                 let _ = session.close().await;
             }
@@ -407,13 +564,34 @@ fn portal_thread(
     });
 }
 
-async fn negotiate(control: bool, token: Option<&str>) -> Result<Negotiated> {
+async fn negotiate(mode: PortalMode, control: bool, token: Option<&str>) -> Result<Negotiated> {
     let sc = Screencast::new()
         .await
         .context("ScreenCast-Portal nicht verfügbar")?;
     let cursor = match sc.available_cursor_modes().await {
         Ok(m) if m.contains(CursorMode::EMBEDDED) => CursorMode::EMBEDDED,
         _ => CursorMode::HIDDEN,
+    };
+    let available_sources = sc.available_source_types().await.unwrap_or(SourceType::MONITOR);
+    let sources = match mode {
+        PortalMode::VirtualOnly => {
+            if !available_sources.contains(SourceType::VIRTUAL) {
+                bail!("Das ScreenCast-Portal unterstützt keine virtuellen Displays");
+            }
+            SourceType::VIRTUAL
+        }
+        PortalMode::Normal => {
+            if available_sources.contains(SourceType::VIRTUAL) {
+                SourceType::MONITOR | SourceType::VIRTUAL
+            } else {
+                SourceType::MONITOR
+            }
+        }
+    };
+    let persist = if mode == PortalMode::Normal {
+        PersistMode::ExplicitlyRevoked
+    } else {
+        PersistMode::DoNot
     };
 
     if control {
@@ -429,7 +607,7 @@ async fn negotiate(control: bool, token: Option<&str>) -> Result<Negotiated> {
             SelectDevicesOptions::default()
                 .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER)
                 .set_restore_token(token)
-                .set_persist_mode(PersistMode::ExplicitlyRevoked),
+                .set_persist_mode(persist),
         )
         .await
         .context("Geräteauswahl")?
@@ -439,8 +617,8 @@ async fn negotiate(control: bool, token: Option<&str>) -> Result<Negotiated> {
             &session,
             SelectSourcesOptions::default()
                 .set_cursor_mode(cursor)
-                .set_sources(SourceType::MONITOR)
-                .set_multiple(true),
+                .set_sources(sources)
+                .set_multiple(mode == PortalMode::Normal),
         )
         .await
         .context("Quellenauswahl")?
@@ -468,7 +646,7 @@ async fn negotiate(control: bool, token: Option<&str>) -> Result<Negotiated> {
             .context("PipeWire-Verbindung öffnen")?;
         Ok(Negotiated {
             monitors: to_monitors(&streams),
-            session: PortalSession::Control { rd, session, streams },
+            session: PortalSession::Control { rd, session },
             fd,
             token,
         })
@@ -481,10 +659,10 @@ async fn negotiate(control: bool, token: Option<&str>) -> Result<Negotiated> {
             &session,
             SelectSourcesOptions::default()
                 .set_cursor_mode(cursor)
-                .set_sources(SourceType::MONITOR)
-                .set_multiple(true)
+                .set_sources(sources)
+                .set_multiple(mode == PortalMode::Normal)
                 .set_restore_token(token)
-                .set_persist_mode(PersistMode::ExplicitlyRevoked),
+                .set_persist_mode(persist),
         )
         .await
         .context("Quellenauswahl")?
@@ -529,8 +707,7 @@ const WHEEL_STEP: f32 = 100.0;
 struct Injector<'a> {
     rd: &'a RemoteDesktop,
     session: &'a Session<RemoteDesktop>,
-    monitors: Vec<Monitor>,
-    layout: Layout,
+    monitors: Arc<Mutex<Vec<Monitor>>>,
     /// Index des gerade übertragenen Bildschirms oder [`ALL_MONITORS`].
     current: Arc<AtomicUsize>,
     pressed_keys: HashSet<i32>,
@@ -542,13 +719,12 @@ impl<'a> Injector<'a> {
     fn new(
         rd: &'a RemoteDesktop,
         session: &'a Session<RemoteDesktop>,
-        monitors: Vec<Monitor>,
+        monitors: Arc<Mutex<Vec<Monitor>>>,
         current: Arc<AtomicUsize>,
     ) -> Self {
         Self {
             rd,
             session,
-            layout: layout_of_monitors(&monitors),
             monitors,
             current,
             pressed_keys: HashSet::new(),
@@ -557,9 +733,9 @@ impl<'a> Injector<'a> {
         }
     }
 
-    async fn run(&mut self, input: InputReceiver, mut stop_rx: oneshot::Receiver<()>) {
-        let mut input = InputQueue::new(input);
-        if self.monitors.iter().any(|m| m.size.is_none()) {
+    async fn run(&mut self, input: Arc<tokio::sync::Mutex<InputQueue>>, mut stop_rx: oneshot::Receiver<()>) {
+        let mut input = input.lock().await;
+        if self.monitors.lock().unwrap().iter().any(|m| m.size.is_none()) {
             warn!("Bildschirmgröße unbekannt – Mausbewegungen teilweise nicht möglich");
         }
         loop {
@@ -579,18 +755,22 @@ impl<'a> Injector<'a> {
         match ev {
             InputEvent::MouseMove { x, y } => {
                 let idx = self.current.load(Ordering::Relaxed);
-                let target = if idx == ALL_MONITORS as usize {
-                    self.layout
-                        .locate(x, y)
-                        .and_then(|(i, lx, ly)| Some((self.monitors.get(i)?.node_id, lx, ly)))
-                } else {
-                    match self.monitors.get(idx) {
-                        Some(Monitor { node_id, size: Some((w, h)), .. }) => Some((
-                            *node_id,
-                            (x.clamp(0.0, 1.0) as f64) * (w - 1.0),
-                            (y.clamp(0.0, 1.0) as f64) * (h - 1.0),
-                        )),
-                        _ => None,
+                let target = {
+                    let mons = self.monitors.lock().unwrap();
+                    if idx == ALL_MONITORS as usize {
+                        let layout = layout_of_monitors(&mons);
+                        layout
+                            .locate(x, y)
+                            .and_then(|(i, lx, ly)| Some((mons.get(i)?.node_id, lx, ly)))
+                    } else {
+                        match mons.get(idx) {
+                            Some(Monitor { node_id, size: Some((w, h)), .. }) => Some((
+                                *node_id,
+                                (x.clamp(0.0, 1.0) as f64) * (w - 1.0),
+                                (y.clamp(0.0, 1.0) as f64) * (h - 1.0),
+                            )),
+                            _ => None,
+                        }
                     }
                 };
                 if let Some((node_id, x, y)) = target {

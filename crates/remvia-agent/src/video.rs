@@ -22,7 +22,7 @@ use tracing::{debug, error, info, warn};
 use crate::{
     capture::CaptureEvent,
     convert::to_i420,
-    encoder::Vp8Encoder,
+    encoder::VideoEncoder,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +41,9 @@ pub struct VideoSettings {
     pub max_width: u32,
     /// Eingaben des Viewers ausführen (sonst nur ansehen).
     pub control: bool,
+    /// Video-Codec (Hardware-H.264 oder Software-VP8).
+    #[serde(default)]
+    pub codec: remvia_proto::VideoCodec,
 }
 
 /// Befehle an die laufende Pipeline.
@@ -49,6 +52,8 @@ pub enum VideoCommand {
     SelectMonitor(u32),
     /// Bildrate und Bitrate ändern (Werte bereits begrenzt).
     SetQuality { fps: u32, bitrate_kbps: u32 },
+    /// Ziel-Auflösung ändern oder virtuelles Display aktivieren (0×0 = zurücksetzen).
+    SetResolution { width: u32, height: u32, virtual_display: bool },
     /// Zwischenablage im Helfer (Dienstmodus); die lokale Pipeline ignoriert
     /// das, dort synchronisiert die Sitzung selbst.
     Clipboard(ClipboardCommand),
@@ -67,7 +72,12 @@ pub enum ClipboardCommand {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum VideoEvent {
     /// Aufnahme läuft; verfügbare Bildschirme und der aktuelle.
-    Ready { monitors: Vec<remvia_proto::MonitorInfo>, current: u32 },
+    Ready {
+        monitors: Vec<remvia_proto::MonitorInfo>,
+        current: u32,
+        #[serde(default)]
+        resolution_change: bool,
+    },
     MonitorChanged(u32),
     /// Hinweis an den Viewer, die Sitzung läuft weiter.
     Notice(String),
@@ -137,6 +147,7 @@ impl VideoPipeline {
                                 y: 0,
                             }],
                             current: 0,
+                            resolution_change: false,
                         });
                         run_test_pattern(settings, &ch.frames, ch.keyframe.clone(), &stop2)
                     }
@@ -169,7 +180,8 @@ struct Sink<'a> {
     settings: VideoSettings,
     tx: &'a mpsc::Sender<EncodedFrame>,
     keyframe: Arc<AtomicBool>,
-    encoder: Option<Vp8Encoder>,
+    encoder: Option<VideoEncoder>,
+    encoder_created: Instant,
     started: Instant,
     last: Option<Instant>,
     frames: u64,
@@ -177,12 +189,14 @@ struct Sink<'a> {
 
 impl<'a> Sink<'a> {
     fn new(settings: VideoSettings, tx: &'a mpsc::Sender<EncodedFrame>, keyframe: Arc<AtomicBool>) -> Self {
+        let now = Instant::now();
         Self {
             settings,
             tx,
             keyframe,
             encoder: None,
-            started: Instant::now(),
+            encoder_created: now,
+            started: now,
             last: None,
             frames: 0,
         }
@@ -190,18 +204,29 @@ impl<'a> Sink<'a> {
 
     /// Gibt `false` zurück, wenn der Empfänger weg ist.
     fn push(&mut self, i420: &[u8], width: usize, height: usize) -> Result<bool> {
-        let needs_new = self
-            .encoder
-            .as_ref()
-            .is_none_or(|e| e.width() != width || e.height() != height);
+        let kf_req = self.keyframe.swap(false, Ordering::Relaxed);
+        let h264_rekey = kf_req
+            && self.settings.codec == remvia_proto::VideoCodec::H264
+            && self.encoder.is_some()
+            && self.encoder_created.elapsed() >= Duration::from_millis(1500);
+        let needs_new = h264_rekey
+            || self
+                .encoder
+                .as_ref()
+                .is_none_or(|e| e.width() != width || e.height() != height);
         if needs_new {
-            info!("Encoder: {width}x{height} @ {} fps, {} kbit/s", self.settings.fps, self.settings.bitrate_kbps);
-            self.encoder = Some(Vp8Encoder::new(
+            info!(
+                "Encoder ({:?}): {width}x{height} @ {} fps, {} kbit/s",
+                self.settings.codec, self.settings.fps, self.settings.bitrate_kbps
+            );
+            self.encoder = Some(VideoEncoder::new(
+                self.settings.codec,
                 width as u32,
                 height as u32,
                 self.settings.fps,
                 self.settings.bitrate_kbps,
             )?);
+            self.encoder_created = Instant::now();
         }
         let enc = self.encoder.as_mut().expect("Encoder vorhanden");
 
@@ -213,7 +238,7 @@ impl<'a> Sink<'a> {
         self.last = Some(now);
         let pts = (now - self.started).as_millis() as i64;
 
-        let force_key = needs_new | self.keyframe.swap(false, Ordering::Relaxed);
+        let force_key = needs_new | kf_req;
         for data in enc.encode(i420, pts, force_key)? {
             match self.tx.try_send(EncodedFrame { data, duration }) {
                 Ok(()) => {}
@@ -317,12 +342,14 @@ fn scale_factor(frame_width: usize, max_width: u32, all_monitors: bool, widest_m
 fn run_screen(settings: VideoSettings, ch: Channels, stop: &AtomicBool) -> Result<()> {
     let mut capture = crate::capture::open(settings.fps, ch.input, settings.control)?;
     info!("Bildschirmaufnahme gestartet");
+    let resolution_change = capture.supports_resolution_change();
     let initial_monitors = capture.monitors();
     let mut widest_monitor = max_monitor_width(&initial_monitors);
     let mut current_monitor = capture.current_monitor();
     let _ = ch.events.send(VideoEvent::Ready {
         monitors: initial_monitors,
         current: current_monitor,
+        resolution_change,
     });
 
     let mut sink = Sink::new(settings, &ch.frames, ch.keyframe.clone());
@@ -330,6 +357,7 @@ fn run_screen(settings: VideoSettings, ch: Channels, stop: &AtomicBool) -> Resul
     let mut dims: Option<(usize, usize)> = None;
     let mut min_interval = Duration::from_secs(1) / settings.fps.max(1);
     let mut last_sent: Option<Instant> = None;
+    let mut effective_max_width = settings.max_width;
 
     while !stop.load(Ordering::Relaxed) {
         while let Ok(cmd) = ch.commands.try_recv() {
@@ -346,6 +374,28 @@ fn run_screen(settings: VideoSettings, ch: Channels, stop: &AtomicBool) -> Resul
                 VideoCommand::SetQuality { fps, bitrate_kbps } => {
                     sink.set_quality(fps, bitrate_kbps);
                     min_interval = Duration::from_secs(1) / fps.max(1);
+                }
+                VideoCommand::SetResolution { width, height, virtual_display } => {
+                    match capture.set_resolution(width, height, virtual_display) {
+                        Ok(()) => {
+                            // Bei expliziter Zielauflösung (z. B. 4K) nicht mehr herunterrechnen.
+                            effective_max_width = if width > 0 && height > 0 { 0 } else { settings.max_width };
+                            dims = None;
+                            last_sent = None;
+                            let monitors = capture.monitors();
+                            widest_monitor = max_monitor_width(&monitors);
+                            current_monitor = capture.current_monitor();
+                            let _ = ch.events.send(VideoEvent::Ready {
+                                monitors,
+                                current: current_monitor,
+                                resolution_change,
+                            });
+                        }
+                        Err(e) => {
+                            warn!("Auflösungswechsel: {e:#}");
+                            let _ = ch.events.send(VideoEvent::Notice(format!("Auflösung: {e:#}")));
+                        }
+                    }
                 }
                 VideoCommand::Clipboard(_) => {}
             }
@@ -366,6 +416,7 @@ fn run_screen(settings: VideoSettings, ch: Channels, stop: &AtomicBool) -> Resul
                     let _ = ch.events.send(VideoEvent::Ready {
                         monitors,
                         current: current_monitor,
+                        resolution_change,
                     });
                 }
             }
@@ -392,7 +443,7 @@ fn run_screen(settings: VideoSettings, ch: Channels, stop: &AtomicBool) -> Resul
 
         let factor = scale_factor(
             frame.width,
-            settings.max_width,
+            effective_max_width,
             current_monitor == remvia_proto::ALL_MONITORS,
             widest_monitor,
         );
@@ -445,7 +496,7 @@ mod tests {
             .map(|k| (0..w * h * 4).map(|i| (i as u8).wrapping_mul(7).wrapping_add(k * 31)).collect())
             .collect();
         let mut i420 = Vec::new();
-        let mut enc = Vp8Encoder::new(1920, 1080, 30, 4000).unwrap();
+        let mut enc = crate::encoder::Vp8Encoder::new(1920, 1080, 30, 4000).unwrap();
         let n = 30;
         let (mut t_conv, mut t_enc) = (Duration::ZERO, Duration::ZERO);
         for i in 0..n {

@@ -306,6 +306,15 @@ pub enum ViewerControl {
     SelectMonitor { index: u32 },
     /// Bildrate (1–60) und Bitrate in kbit/s (200–20000); der Agent begrenzt.
     SetQuality { fps: u32, bitrate_kbps: u32 },
+    /// Ziel-Auflösung ändern (0×0 = Originalauflösung wiederherstellen).
+    /// Mit `virtual_display = true` wird (sofern unterstützt, z. B. KDE Wayland)
+    /// ein virtuelles Display angelegt und auf diese Auflösung gestellt.
+    SetResolution {
+        width: u32,
+        height: u32,
+        #[serde(default)]
+        virtual_display: bool,
+    },
     SetClipboardSync { enabled: bool },
     /// Zwischenablage des Viewers → Gerät.
     Clipboard { text: String },
@@ -347,6 +356,12 @@ pub enum AgentControl {
         control: bool,
         clipboard: bool,
         files: bool,
+        /// Aktiver Video-Codec (fehlt bei älteren Agents → VP8).
+        #[serde(default)]
+        codec: VideoCodec,
+        /// Zielsystem unterstützt Auflösungswechsel bzw. virtuelles Display.
+        #[serde(default)]
+        resolution_change: bool,
     },
     MonitorChanged { index: u32 },
     /// Zwischenablage des Geräts → Viewer.
@@ -377,6 +392,15 @@ pub struct MonitorInfo {
 
 /// Monitor-Index für „alle Bildschirme zusammen“.
 pub const ALL_MONITORS: u32 = u32::MAX;
+
+/// Verwendeter Video-Codec für den Stream.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoCodec {
+    #[default]
+    Vp8,
+    H264,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DirEntry {
@@ -484,6 +508,8 @@ pub enum UiLine {
         start_minimized: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         auto_update: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        autostart: Option<bool>,
     },
     /// Jetzt nach einer neuen Version suchen.
     CheckUpdate,
@@ -526,6 +552,12 @@ pub struct UiConfig {
     /// Regelmäßig nach neuen Versionen suchen.
     #[serde(default)]
     pub auto_update: bool,
+    /// Remvia automatisch bei der Anmeldung starten.
+    #[serde(default)]
+    pub autostart: bool,
+    /// Autostart wird vom Windows-Dienst übernommen (Schalter nicht änderbar).
+    #[serde(default)]
+    pub autostart_by_service: bool,
 }
 
 /// Neue Version aus den GitHub-Releases.

@@ -14,6 +14,7 @@
 
 #![cfg(windows)]
 
+pub mod autostart;
 pub mod console;
 pub mod desktop;
 pub mod dxgi;

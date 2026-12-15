@@ -108,7 +108,7 @@ mod tests {
     #[tokio::test]
     async fn rahmen_hin_und_zurueck() {
         let (mut a, mut b) = tokio::io::duplex(1024);
-        let settings = VideoSettings { source: SourceKind::Screen, fps: 30, bitrate_kbps: 4000, max_width: 1920, control: true };
+        let settings = VideoSettings { source: SourceKind::Screen, fps: 30, bitrate_kbps: 4000, max_width: 1920, control: true, codec: remvia_proto::VideoCodec::Vp8 };
         let writer = tokio::spawn(async move {
             write_message(&mut a, &ToHelper::Start { settings }).await.unwrap();
             write_frame(&mut a, &EncodedFrame { data: Bytes::from_static(b"vp8"), duration: Duration::from_millis(33) })

@@ -103,6 +103,8 @@ struct SessionInfo {
     control: bool,
     clipboard: bool,
     files: bool,
+    codec: remvia_proto::VideoCodec,
+    resolution_change: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -213,7 +215,7 @@ pub struct Viewer {
     net: net::Handle,
     events: stdmpsc::Receiver<NetEvent>,
     // Video
-    video_tx: stdmpsc::SyncSender<(bytes::Bytes, bool)>,
+    video_tx: stdmpsc::SyncSender<(remvia_proto::VideoCodec, bytes::Bytes, bool)>,
     frame: Arc<Mutex<Option<decode::Rgba>>>,
     texture: Option<egui::TextureHandle>,
     image_size: [usize; 2],
@@ -293,7 +295,7 @@ impl Viewer {
         );
 
         // Decoder-Thread
-        let (video_tx, video_rx) = stdmpsc::sync_channel::<(bytes::Bytes, bool)>(8);
+        let (video_tx, video_rx) = stdmpsc::sync_channel::<(remvia_proto::VideoCodec, bytes::Bytes, bool)>(8);
         let frame = Arc::new(Mutex::new(None));
         {
             let frame = frame.clone();
@@ -302,17 +304,26 @@ impl Viewer {
             std::thread::Builder::new()
                 .name("remvia-decode".into())
                 .spawn(move || {
-                    let mut dec = match decode::Vp8Decoder::new() {
-                        Ok(d) => d,
-                        Err(e) => return eprintln!("{e:#}"),
-                    };
+                    let mut dec: Option<decode::VideoDecoder> = None;
                     let mut need_key = true;
-                    while let Ok((data, key)) = video_rx.recv() {
+                    while let Ok((codec, data, key)) = video_rx.recv() {
+                        if dec.as_ref().is_none_or(|d| d.codec() != codec) {
+                            match decode::VideoDecoder::new(codec) {
+                                Ok(d) => {
+                                    dec = Some(d);
+                                    need_key = true;
+                                }
+                                Err(e) => {
+                                    eprintln!("{e:#}");
+                                    continue;
+                                }
+                            }
+                        }
                         if need_key && !key {
                             let _ = cmds.send(NetCmd::KeyframeRequest);
                             continue;
                         }
-                        match dec.decode(&data) {
+                        match dec.as_mut().unwrap().decode(&data) {
                             Ok(Some(img)) => {
                                 need_key = false;
                                 *frame.lock().unwrap() = Some(img);
@@ -531,8 +542,8 @@ impl Viewer {
                 NetEvent::Control(m) => self.on_control(m, ctx),
                 NetEvent::FileText(m) => self.on_file_text(m),
                 NetEvent::FileData(d) => self.on_file_data(&d),
-                NetEvent::Video { data, keyframe } => {
-                    if self.video_tx.try_send((data, keyframe)).is_err() {
+                NetEvent::Video { codec, data, keyframe } => {
+                    if self.video_tx.try_send((codec, data, keyframe)).is_err() {
                         let _ = self.net.cmds.send(NetCmd::KeyframeRequest);
                     }
                 }
@@ -583,9 +594,9 @@ impl Viewer {
                     self.closed = Some(message.unwrap_or_else(|| "Zugriff verweigert".into()));
                 }
             }
-            AgentControl::SessionInfo { monitors, monitor, control, clipboard, files } => {
+            AgentControl::SessionInfo { monitors, monitor, control, clipboard, files, codec, resolution_change } => {
                 let was_multi = self.multi_window;
-                self.info = Some(SessionInfo { monitors, monitor, control, clipboard, files });
+                self.info = Some(SessionInfo { monitors, monitor, control, clipboard, files, codec, resolution_change });
                 if was_multi {
                     self.sync_extra_windows(true);
                 }
@@ -941,8 +952,15 @@ impl Viewer {
                     self.toggle_fullscreen(ui.ctx());
                 }
                 let Some(info) = &self.info else { return };
-                let (monitors, current, control, clip, files) =
-                    (info.monitors.clone(), info.monitor, info.control, info.clipboard, info.files);
+                let (monitors, current, control, clip, files, codec, res_change) = (
+                    info.monitors.clone(),
+                    info.monitor,
+                    info.control,
+                    info.clipboard,
+                    info.files,
+                    info.codec,
+                    info.resolution_change,
+                );
 
                 let chat = if self.unread > 0 { format!("Chat · {}", self.unread) } else { "Chat".into() };
                 let kind = if self.panel == Panel::Chat { Kind::Active } else { Kind::Secondary };
@@ -972,6 +990,41 @@ impl Viewer {
                         self.quality = q;
                         let (_, fps, kbps) = QUALITY[q];
                         self.ctrl(&ViewerControl::SetQuality { fps, bitrate_kbps: kbps });
+                    }
+                    let codec_label = match codec {
+                        remvia_proto::VideoCodec::H264 => "Codec: H.264 (Hardware)",
+                        remvia_proto::VideoCodec::Vp8 => "Codec: VP8",
+                    };
+                    ui.label(theme::muted(ui, codec_label));
+                    if res_change {
+                        ui.separator();
+                        theme::section(ui, "Ziel-Auflösung");
+                        if ui.button("Original wiederherstellen").clicked() {
+                            self.ctrl(&ViewerControl::SetResolution { width: 0, height: 0, virtual_display: false });
+                            ui.close();
+                        }
+                        ui.label(theme::muted(ui, "Virtuelles Display (wie RDP)"));
+                        for (label, w, h) in [
+                            ("3840 × 2160 (4K)", 3840u32, 2160u32),
+                            ("2560 × 1440 (QHD)", 2560, 1440),
+                            ("1920 × 1080 (Full HD)", 1920, 1080),
+                        ] {
+                            if ui.button(format!("Virtuell: {label}")).clicked() {
+                                self.ctrl(&ViewerControl::SetResolution { width: w, height: h, virtual_display: true });
+                                ui.close();
+                            }
+                        }
+                        ui.label(theme::muted(ui, "Physischer Monitor"));
+                        for (label, w, h) in [
+                            ("3840 × 2160 (4K)", 3840u32, 2160u32),
+                            ("2560 × 1440 (QHD)", 2560, 1440),
+                            ("1920 × 1080 (Full HD)", 1920, 1080),
+                        ] {
+                            if ui.button(format!("Monitor: {label}")).clicked() {
+                                self.ctrl(&ViewerControl::SetResolution { width: w, height: h, virtual_display: false });
+                                ui.close();
+                            }
+                        }
                     }
                     if control {
                         ui.separator();

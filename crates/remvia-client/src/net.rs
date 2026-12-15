@@ -15,18 +15,18 @@ use bytes::{Bytes, BytesMut};
 use futures_util::{SinkExt, StreamExt};
 use remvia_core::relay::{self, kind, KeyPair, Role, Sealer, VideoAssembler};
 use remvia_proto::{
-    sdp_fingerprint, AgentControl, FileMessage, IceCandidate, IceServer, ServerToViewer, ViewerToServer,
-    RELAY_SESSION_ID_LEN,
+    sdp_fingerprint, AgentControl, FileMessage, IceCandidate, IceServer, ServerToViewer,
+    VideoCodec, ViewerToServer, RELAY_SESSION_ID_LEN,
 };
 use rtc::interceptor::Registry;
 use rtc::media::io::sample_builder::SampleBuilder;
 use rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors;
-use rtc::peer_connection::configuration::media_engine::{MediaEngine, MIME_TYPE_VP8};
+use rtc::peer_connection::configuration::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_VP8};
 use rtc::peer_connection::configuration::RTCConfigurationBuilder;
 use rtc::peer_connection::sdp::RTCSessionDescription;
 use rtc::peer_connection::transport::RTCIceServer;
 use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
-use rtc::rtp::codec::vp8::Vp8Packet;
+use rtc::rtp::codec::{h264::H264Packet, vp8::Vp8Packet};
 use rtc::rtp_transceiver::rtp_sender::{RTCPFeedback, RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue, Message};
@@ -58,7 +58,7 @@ pub enum NetEvent {
     Control(AgentControl),
     FileText(FileMessage),
     FileData(Bytes),
-    Video { data: Bytes, keyframe: bool },
+    Video { codec: VideoCodec, data: Bytes, keyframe: bool },
     Closed(String),
 }
 
@@ -187,6 +187,19 @@ impl PeerConnectionEventHandler for Handler {
 
 async fn new_peer(ice: Vec<IceServer>, tx: mpsc::UnboundedSender<Internal>) -> Result<Arc<dyn PeerConnection>> {
     let runtime = webrtc::runtime::default_runtime().context("keine Async-Runtime")?;
+    let h264 = RTCRtpCodecParameters {
+        rtp_codec: RTCRtpCodec {
+            mime_type: MIME_TYPE_H264.to_owned(),
+            clock_rate: 90000,
+            channels: 0,
+            sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f".to_owned(),
+            rtcp_feedback: vec![
+                RTCPFeedback { typ: "nack".into(), parameter: String::new() },
+                RTCPFeedback { typ: "nack".into(), parameter: "pli".into() },
+            ],
+        },
+        payload_type: 102,
+    };
     let vp8 = RTCRtpCodecParameters {
         rtp_codec: RTCRtpCodec {
             mime_type: MIME_TYPE_VP8.to_owned(),
@@ -201,6 +214,7 @@ async fn new_peer(ice: Vec<IceServer>, tx: mpsc::UnboundedSender<Internal>) -> R
         payload_type: 96,
     };
     let mut media = MediaEngine::default();
+    media.register_codec(h264, RtpCodecKind::Video)?;
     media.register_codec(vp8, RtpCodecKind::Video)?;
     let registry = register_default_interceptors(Registry::new(), &mut media)?;
     let config = RTCConfigurationBuilder::new()
@@ -255,16 +269,43 @@ async fn read_channel(dc: Arc<dyn DataChannel>, label: String, out: Out) {
     }
 }
 
-/// Setzt VP8-Bilder aus RTP-Paketen zusammen.
+/// Setzt VP8- oder H.264-Bilder aus RTP-Paketen zusammen.
 async fn read_track(track: Arc<dyn TrackRemote>, out: Out) {
-    let mut builder = SampleBuilder::new(128, Vp8Packet::default(), 90000);
+    enum Builder {
+        Vp8(SampleBuilder<Vp8Packet>),
+        H264(SampleBuilder<H264Packet>),
+    }
+    let mut builder: Option<Builder> = None;
     while let Some(ev) = track.poll().await {
         if let TrackRemoteEvent::OnRtpPacket(pkt) = ev {
             let now = Instant::now();
-            builder.push(now, pkt);
-            while let Some(sample) = builder.pop(now) {
-                let keyframe = relay::is_vp8_keyframe(&sample.data);
-                out.send(NetEvent::Video { data: sample.data, keyframe });
+            if builder.is_none() {
+                let is_h264 = track
+                    .codec(pkt.header.ssrc)
+                    .await
+                    .map(|c| c.mime_type.eq_ignore_ascii_case(MIME_TYPE_H264))
+                    .unwrap_or(pkt.header.payload_type == 102);
+                builder = Some(if is_h264 {
+                    Builder::H264(SampleBuilder::new(256, H264Packet::default(), 90000))
+                } else {
+                    Builder::Vp8(SampleBuilder::new(128, Vp8Packet::default(), 90000))
+                });
+            }
+            match builder.as_mut().unwrap() {
+                Builder::Vp8(b) => {
+                    b.push(now, pkt);
+                    while let Some(sample) = b.pop(now) {
+                        let keyframe = relay::is_vp8_keyframe(&sample.data);
+                        out.send(NetEvent::Video { codec: VideoCodec::Vp8, data: sample.data, keyframe });
+                    }
+                }
+                Builder::H264(b) => {
+                    b.push(now, pkt);
+                    while let Some(sample) = b.pop(now) {
+                        let keyframe = relay::is_h264_keyframe(&sample.data);
+                        out.send(NetEvent::Video { codec: VideoCodec::H264, data: sample.data, keyframe });
+                    }
+                }
             }
         }
     }
@@ -312,6 +353,7 @@ async fn attempt(
     let mut opener = None;
     let mut queued: Vec<Bytes> = vec![];
     let mut assembler = VideoAssembler::default();
+    let mut relay_codec = VideoCodec::Vp8;
     let ice_deadline = tokio::time::sleep(ICE_TIMEOUT);
     tokio::pin!(ice_deadline);
     let mut ping = tokio::time::interval(Duration::from_secs(30));
@@ -371,7 +413,7 @@ async fn attempt(
                                 opener = Some(ch.opener);
                                 out.send(NetEvent::Secure { agent_fp, viewer_fp, how: "Relay, AES-256-GCM" });
                                 for f in std::mem::take(&mut queued) {
-                                    relay_in(&f, opener.as_mut().expect("gesetzt"), &mut assembler, out)?;
+                                    relay_in(&f, opener.as_mut().expect("gesetzt"), &mut assembler, &mut relay_codec, out)?;
                                 }
                             }
                             ServerToViewer::SessionClosed { reason, .. } => break Outcome::Closed(reason),
@@ -386,7 +428,7 @@ async fn attempt(
                         }
                         let frame = b.slice(RELAY_SESSION_ID_LEN..);
                         match opener.as_mut() {
-                            Some(o) => relay_in(&frame, o, &mut assembler, out)?,
+                            Some(o) => relay_in(&frame, o, &mut assembler, &mut relay_codec, out)?,
                             None => queued.push(frame),
                         }
                     }
@@ -481,11 +523,22 @@ async fn attempt(
     Ok(outcome)
 }
 
-fn relay_in(frame: &[u8], opener: &mut relay::Opener, asm: &mut VideoAssembler, out: &Out) -> Result<()> {
+fn relay_in(
+    frame: &[u8],
+    opener: &mut relay::Opener,
+    asm: &mut VideoAssembler,
+    codec: &mut VideoCodec,
+    out: &Out,
+) -> Result<()> {
     let (k, data) = opener.open(frame)?;
     match k {
         kind::CONTROL => match serde_json::from_slice::<AgentControl>(&data) {
-            Ok(m) => out.send(NetEvent::Control(m)),
+            Ok(m) => {
+                if let AgentControl::SessionInfo { codec: c, .. } = &m {
+                    *codec = *c;
+                }
+                out.send(NetEvent::Control(m));
+            }
             Err(e) => eprintln!("Steuer-Nachricht ungültig: {e}"),
         },
         kind::FILE_TEXT => {
@@ -496,7 +549,7 @@ fn relay_in(frame: &[u8], opener: &mut relay::Opener, asm: &mut VideoAssembler, 
         kind::FILE_DATA => out.send(NetEvent::FileData(Bytes::from(data))),
         kind::VIDEO => {
             if let Some((keyframe, frame)) = asm.push(&data) {
-                out.send(NetEvent::Video { data: Bytes::from(frame), keyframe });
+                out.send(NetEvent::Video { codec: *codec, data: Bytes::from(frame), keyframe });
             }
         }
         other => bail!("Unbekannter Relay-Rahmen {other}"),

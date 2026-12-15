@@ -60,6 +60,20 @@
       <span id="session-stats" class="muted"></span>
       <div class="tools">
         <select id="monitor-select" hidden aria-label="Bildschirm"></select>
+        <select id="resolution-select" hidden aria-label="Auflösung" title="Ziel-Auflösung ändern oder virtuelles Display nutzen">
+          <option value="original">Auflösung: Original</option>
+          <option value="fit_virtual">An meinen Bildschirm (Virtuell)</option>
+          <optgroup label="Virtuelles Display (wie RDP)">
+            <option value="v:3840x2160">Virtuell: 3840 × 2160 (4K)</option>
+            <option value="v:2560x1440">Virtuell: 2560 × 1440 (QHD)</option>
+            <option value="v:1920x1080">Virtuell: 1920 × 1080 (Full HD)</option>
+          </optgroup>
+          <optgroup label="Physischer Monitor">
+            <option value="3840x2160">Monitor: 3840 × 2160 (4K)</option>
+            <option value="2560x1440">Monitor: 2560 × 1440 (QHD)</option>
+            <option value="1920x1080">Monitor: 1920 × 1080 (Full HD)</option>
+          </optgroup>
+        </select>
         <select id="keys-select" hidden aria-label="Sondertasten" title="Tastenkombination auf dem Gerät auslösen">
           <option value="">Tasten …</option>
           <option value="ctrl_alt_del">Strg+Alt+Entf</option>

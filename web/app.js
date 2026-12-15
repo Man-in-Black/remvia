@@ -33,6 +33,7 @@ const ui = {
   secureCode: $("secure-code"),
   stats: $("session-stats"),
   monitor: $("monitor-select"),
+  resolution: $("resolution-select"),
   keys: $("keys-select"),
   quality: $("quality-select"),
   clipWrap: $("clip-wrap"),
@@ -564,7 +565,8 @@ function onRelayVideo(chunk) {
   if (v.needKey && !key) return requestKeyframe();
   if (!v.decoder || v.decoder.state === "closed") {
     v.decoder = relayDecoder();
-    v.decoder.configure({ codec: "vp8", optimizeForLatency: true });
+    const codec = current.codec === "h264" ? "avc1.42e01f" : "vp8";
+    v.decoder.configure({ codec, optimizeForLatency: true });
   }
   v.needKey = false;
   v.decoder.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: Math.round(performance.now() * 1000), data }));
@@ -589,6 +591,8 @@ function endSession(reason) {
   for (const ch of Object.values(current.ch)) if (ch instanceof RelayChannel) ch.readyState = "closed";
   current = null;
   ui.video.srcObject = null;
+  ui.resolution.value = "original";
+  ui.resolution.hidden = true;
   ui.auth.hidden = true;
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
   ui.session.hidden = true;
@@ -773,6 +777,7 @@ ui.authCancel.onclick = () => endSession("Abgebrochen");
 
 function onSessionInfo(info) {
   current.info = info;
+  current.codec = info.codec || "vp8";
   ui.monitor.replaceChildren();
   for (const m of info.monitors) {
     const o = document.createElement("option");
@@ -788,6 +793,7 @@ function onSessionInfo(info) {
   }
   ui.monitor.value = String(info.monitor);
   ui.monitor.hidden = info.monitors.length < 2;
+  ui.resolution.hidden = !info.resolution_change;
   ui.keys.hidden = !info.control;
   ui.quality.hidden = false;
   ui.quality.value = store.get("remvia.quality") || "balanced";
@@ -806,6 +812,23 @@ function onSessionInfo(info) {
 
 const ALL_MONITORS = 4294967295; // u32::MAX
 ui.monitor.onchange = () => ctrl({ type: "select_monitor", index: Number(ui.monitor.value) });
+
+ui.resolution.onchange = () => {
+  const val = ui.resolution.value;
+  if (val === "original") {
+    ctrl({ type: "set_resolution", width: 0, height: 0, virtual_display: false });
+  } else if (val === "fit_virtual") {
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.max(640, Math.round((window.screen.width * dpr) / 2) * 2);
+    const h = Math.max(480, Math.round((window.screen.height * dpr) / 2) * 2);
+    ctrl({ type: "set_resolution", width: w, height: h, virtual_display: true });
+  } else {
+    const virtual_display = val.startsWith("v:");
+    const [w, h] = val.replace(/^v:/, "").split("x").map(Number);
+    if (w && h) ctrl({ type: "set_resolution", width: w, height: h, virtual_display });
+  }
+  surface().focus();
+};
 
 // Qualitätsstufen: Bildrate und Bitrate.
 const QUALITY = {

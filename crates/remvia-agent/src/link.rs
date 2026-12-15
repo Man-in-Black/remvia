@@ -118,15 +118,23 @@ pub struct RelayLink {
     out: RelayOut,
     /// Setzt die Video-Pipeline auf „nächstes Bild als Schlüsselbild“.
     keyframe: Arc<AtomicBool>,
+    codec: remvia_proto::VideoCodec,
 }
 
 impl RelayLink {
-    pub fn new(session_id: String, sealer: Sealer, out: RelayOut, keyframe: Arc<AtomicBool>) -> Self {
+    pub fn new(
+        session_id: String,
+        sealer: Sealer,
+        out: RelayOut,
+        keyframe: Arc<AtomicBool>,
+        codec: remvia_proto::VideoCodec,
+    ) -> Self {
         Self {
             session_id,
             sealer: Arc::new(Mutex::new(sealer)),
             out,
             keyframe,
+            codec,
         }
     }
 
@@ -166,10 +174,14 @@ impl Link for RelayLink {
         let out = self.out.clone();
         let sid = self.session_id.clone();
         let keyframe = Arc::clone(&self.keyframe);
+        let codec = self.codec;
         tokio::spawn(async move {
             let mut waiting_for_key = false;
             while let Some(frame) = frames.recv().await {
-                let is_key = relay::is_vp8_keyframe(&frame.data);
+                let is_key = match codec {
+                    remvia_proto::VideoCodec::Vp8 => relay::is_vp8_keyframe(&frame.data),
+                    remvia_proto::VideoCodec::H264 => relay::is_h264_keyframe(&frame.data),
+                };
                 if waiting_for_key && !is_key {
                     continue; // Nach einem verworfenen Bild nur mit Schlüsselbild weiter.
                 }

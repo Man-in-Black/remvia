@@ -251,6 +251,34 @@ pub fn is_vp8_keyframe(data: &[u8]) -> bool {
     data.first().is_some_and(|b| b & 1 == 0)
 }
 
+/// H.264 (Annex-B): enthält mindestens eine IDR-Slice (NAL-Typ 5) oder SPS (7).
+pub fn is_h264_keyframe(data: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 3 < data.len() {
+        let start_len = if data[i] == 0 && data[i + 1] == 0 {
+            if data[i + 2] == 1 {
+                3
+            } else if i + 4 < data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
+                4
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        if start_len > 0 {
+            let nal_type = data[i + start_len] & 0x1f;
+            if nal_type == 5 || nal_type == 7 {
+                return true;
+            }
+            i += start_len + 1;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

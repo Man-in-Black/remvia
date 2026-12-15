@@ -31,7 +31,7 @@ use remvia_proto::{
 use rtc::interceptor::Registry;
 use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors;
-use rtc::peer_connection::configuration::media_engine::{MediaEngine, MIME_TYPE_VP8};
+use rtc::peer_connection::configuration::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_VP8};
 use rtc::peer_connection::configuration::RTCConfigurationBuilder;
 use rtc::peer_connection::sdp::RTCSessionDescription;
 use rtc::peer_connection::transport::RTCIceServer;
@@ -87,6 +87,7 @@ impl Clipboard {
 }
 
 const VP8_PAYLOAD_TYPE: u8 = 96;
+const H264_PAYLOAD_TYPE: u8 = 102;
 const MAX_AUTH_ATTEMPTS: u32 = 3;
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
 /// Ohne Anmeldung wird die Sitzung nach dieser Zeit beendet.
@@ -200,21 +201,36 @@ impl Session {
     pub async fn start_webrtc(p: Params, ice_servers: Vec<IceServer>) -> Result<Self> {
         let runtime = webrtc::runtime::default_runtime().context("keine Async-Runtime")?;
 
-        let vp8 = RTCRtpCodecParameters {
-            rtp_codec: RTCRtpCodec {
-                mime_type: MIME_TYPE_VP8.to_owned(),
-                clock_rate: 90000,
-                channels: 0,
-                sdp_fmtp_line: String::new(),
-                rtcp_feedback: vec![
-                    RTCPFeedback { typ: "nack".into(), parameter: String::new() },
-                    RTCPFeedback { typ: "nack".into(), parameter: "pli".into() },
-                ],
+        let video_codec = match p.video.codec {
+            remvia_proto::VideoCodec::H264 => RTCRtpCodecParameters {
+                rtp_codec: RTCRtpCodec {
+                    mime_type: MIME_TYPE_H264.to_owned(),
+                    clock_rate: 90000,
+                    channels: 0,
+                    sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f".to_owned(),
+                    rtcp_feedback: vec![
+                        RTCPFeedback { typ: "nack".into(), parameter: String::new() },
+                        RTCPFeedback { typ: "nack".into(), parameter: "pli".into() },
+                    ],
+                },
+                payload_type: H264_PAYLOAD_TYPE,
             },
-            payload_type: VP8_PAYLOAD_TYPE,
+            remvia_proto::VideoCodec::Vp8 => RTCRtpCodecParameters {
+                rtp_codec: RTCRtpCodec {
+                    mime_type: MIME_TYPE_VP8.to_owned(),
+                    clock_rate: 90000,
+                    channels: 0,
+                    sdp_fmtp_line: String::new(),
+                    rtcp_feedback: vec![
+                        RTCPFeedback { typ: "nack".into(), parameter: String::new() },
+                        RTCPFeedback { typ: "nack".into(), parameter: "pli".into() },
+                    ],
+                },
+                payload_type: VP8_PAYLOAD_TYPE,
+            },
         };
         let mut media = MediaEngine::default();
-        media.register_codec(vp8.clone(), RtpCodecKind::Video)?;
+        media.register_codec(video_codec.clone(), RtpCodecKind::Video)?;
         let registry = register_default_interceptors(Registry::new(), &mut media)?;
 
         let config = RTCConfigurationBuilder::new()
@@ -264,7 +280,7 @@ impl Session {
                         ssrc: Some(ssrc),
                         ..Default::default()
                     },
-                    codec: vp8.rtp_codec.clone(),
+                    codec: video_codec.rtp_codec.clone(),
                     ..Default::default()
                 }],
             ),
@@ -322,7 +338,13 @@ impl Session {
             tx: input_tx,
         };
         let keyframe = Arc::new(AtomicBool::new(false));
-        let link: DynLink = Arc::new(RelayLink::new(p.session_id.clone(), ch.sealer, out, keyframe.clone()));
+        let link: DynLink = Arc::new(RelayLink::new(
+            p.session_id.clone(),
+            ch.sealer,
+            out,
+            keyframe.clone(),
+            p.video.codec,
+        ));
 
         p.signal_tx.send(AgentToServer::RelayAccept {
             session_id: p.session_id.clone(),
@@ -680,6 +702,11 @@ impl Actor {
                     });
                 }
             }
+            ViewerControl::SetResolution { width, height, virtual_display } => {
+                if let Some(tx) = &self.video_cmd {
+                    let _ = tx.send(VideoCommand::SetResolution { width, height, virtual_display });
+                }
+            }
             ViewerControl::SetClipboardSync { enabled } => {
                 if cfg.allow_clipboard {
                     if let Some(cb) = &self.clipboard {
@@ -951,13 +978,15 @@ impl Actor {
     async fn on_video(&mut self, ev: VideoEvent) {
         let cfg = self.access.config();
         match ev {
-            VideoEvent::Ready { monitors, current } => {
+            VideoEvent::Ready { monitors, current, resolution_change } => {
                 let msg = AgentControl::SessionInfo {
                     monitors,
                     monitor: current,
                     control: self.video.control,
                     clipboard: cfg.allow_clipboard,
                     files: cfg.allow_files,
+                    codec: self.video.codec,
+                    resolution_change,
                 };
                 self.ctrl(&msg).await;
             }

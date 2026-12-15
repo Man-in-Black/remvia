@@ -71,6 +71,9 @@ enum Cmd {
         /// Regelmäßig nach neuen Versionen suchen.
         #[arg(long)]
         auto_update: Option<bool>,
+        /// Bei der Anmeldung automatisch starten.
+        #[arg(long)]
+        autostart: Option<bool>,
     },
     /// Aktuelle Einstellungen anzeigen.
     Status,
@@ -137,6 +140,10 @@ struct Args {
     /// kein Einmal-Kennwort.
     #[arg(long)]
     no_window: bool,
+
+    /// Hardware-Encoder (H.264) deaktivieren und immer VP8 (Software) nutzen.
+    #[arg(long)]
+    software_encoder: bool,
 }
 
 fn main() -> Result<()> {
@@ -226,6 +233,7 @@ fn windows_service_main(ctx: remvia_win::service::ServiceContext) -> Result<()> 
                 bitrate_kbps: 4000,
                 max_width: 1920,
                 control: true,
+                codec: remvia_agent::encoder::preferred_codec(true),
             },
             // Fenster laufen als angemeldeter Benutzer (siehe winsvc).
             show_window: true,
@@ -304,6 +312,7 @@ async fn async_main(cli: Cli) -> Result<()> {
         bitrate_kbps: args.bitrate,
         max_width: args.max_width,
         control: !args.view_only,
+        codec: remvia_agent::encoder::preferred_codec(!args.software_encoder),
     };
     let opts = service::Options {
         server: args.server,
@@ -344,7 +353,10 @@ fn manage(cmd: Cmd, cfg: &mut config::AgentConfig) -> Result<()> {
             cfg.save()?;
             println!("Dauerhaftes Kennwort entfernt.");
         }
-        Cmd::Configure { confirm, clipboard, files, upload_dir, lan, server, close_to_tray, start_minimized, auto_update } => {
+        Cmd::Configure { confirm, clipboard, files, upload_dir, lan, server, close_to_tray, start_minimized, auto_update, autostart } => {
+            if let Some(v) = autostart {
+                remvia_agent::autostart::set_enabled(v)?;
+            }
             let server_changed = match server {
                 Some(s) => {
                     let s = service::normalize_server(&s)?;
@@ -403,6 +415,7 @@ fn print_status(cfg: &config::AgentConfig) {
     println!("In Infobereich:       {}", yn(cfg.close_to_tray));
     println!("Minimiert starten:    {}", yn(cfg.start_minimized));
     println!("Nach Updates suchen:  {}", yn(cfg.auto_update));
+    println!("Autostart:            {}", yn(remvia_agent::autostart::is_enabled()));
     println!("Server:               {}", service::server_display(cfg.server.as_deref().unwrap_or(DEFAULT_SERVER)));
     if let Ok(p) = config::config_path() {
         println!("Konfiguration:        {}", p.display());

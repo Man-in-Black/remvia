@@ -3,11 +3,12 @@
 
 pub mod access;
 pub mod auth;
+pub mod autostart;
 mod capture;
 mod clipboard;
 pub mod config;
 mod convert;
-mod encoder;
+pub mod encoder;
 mod files;
 #[cfg(not(target_os = "android"))]
 pub mod helper;

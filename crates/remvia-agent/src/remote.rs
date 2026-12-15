@@ -94,6 +94,7 @@ impl Desired {
                 self.settings.fps = *fps;
                 self.settings.bitrate_kbps = *bitrate_kbps;
             }
+            VideoCommand::SetResolution { .. } => {}
             VideoCommand::Clipboard(ClipboardCommand::Start) => self.clipboard = true,
             VideoCommand::Clipboard(ClipboardCommand::Enable(e)) => self.clipboard_enabled = Some(*e),
             VideoCommand::Clipboard(ClipboardCommand::Set(_)) => {}
@@ -407,7 +408,7 @@ mod tests {
 
     fn start(host: Arc<TestHost>) -> Viewer {
         let settings =
-            VideoSettings { source: SourceKind::TestPattern, fps: 30, bitrate_kbps: 1000, max_width: 0, control: true };
+            VideoSettings { source: SourceKind::TestPattern, fps: 30, bitrate_kbps: 1000, max_width: 0, control: true, codec: remvia_proto::VideoCodec::Vp8 };
         let (frames_tx, frames) = mpsc::channel(4);
         let (input, input_rx) = mpsc::unbounded_channel();
         let (commands, cmd_rx) = std::sync::mpsc::channel();

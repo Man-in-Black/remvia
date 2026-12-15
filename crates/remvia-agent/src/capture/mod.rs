@@ -73,6 +73,8 @@ mod composite;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 mod desktop;
 #[cfg(target_os = "linux")]
+mod kscreen;
+#[cfg(target_os = "linux")]
 mod portal;
 #[cfg(windows)]
 mod system;
@@ -125,6 +127,17 @@ pub trait ScreenCapture {
     /// Nächste angefallene Meldung, nach jedem [`Self::next_frame`] abholen.
     fn poll_event(&mut self) -> Option<CaptureEvent> {
         None
+    }
+
+    /// Ob das Zielsystem Auflösungswechsel / virtuelles Display unterstützt.
+    fn supports_resolution_change(&self) -> bool {
+        false
+    }
+
+    /// Ändert die Auflösung des aktiven Monitors oder schaltet auf ein
+    /// virtuelles Display um (`0×0` = Originalauflösung wiederherstellen).
+    fn set_resolution(&mut self, _width: u32, _height: u32, _virtual_display: bool) -> Result<()> {
+        anyhow::bail!("Auflösungswechsel wird auf diesem System nicht unterstützt")
     }
 }
 

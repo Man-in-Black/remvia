@@ -23,7 +23,7 @@ use std::{
 
 use bytes::Bytes;
 use remvia_client::{
-    decode::{Rgba, Vp8Decoder},
+    decode::{Rgba, VideoDecoder},
     net::{self, NetCmd, NetEvent},
 };
 use remvia_core::auth::{derive_key, password_response, security_code};
@@ -269,7 +269,7 @@ impl Viewer {
             cmds: handle,
         });
 
-        let (video_tx, video_rx) = stdmpsc::sync_channel::<(Bytes, bool)>(8);
+        let (video_tx, video_rx) = stdmpsc::sync_channel::<(remvia_proto::VideoCodec, Bytes, bool)>(8);
         {
             let shared = shared.clone();
             std::thread::Builder::new()
@@ -353,7 +353,7 @@ impl Drop for Viewer {
     }
 }
 
-fn event_loop(rx: stdmpsc::Receiver<NetEvent>, video: stdmpsc::SyncSender<(Bytes, bool)>, sh: Arc<Shared>) {
+fn event_loop(rx: stdmpsc::Receiver<NetEvent>, video: stdmpsc::SyncSender<(remvia_proto::VideoCodec, Bytes, bool)>, sh: Arc<Shared>) {
     while let Ok(ev) = rx.recv() {
         match ev {
             NetEvent::Status(text) => sh.queue.push(json!({ "t": "status", "text": text })),
@@ -364,8 +364,8 @@ fn event_loop(rx: stdmpsc::Receiver<NetEvent>, video: stdmpsc::SyncSender<(Bytes
                 sh.queue.push(json!({ "t": "secure", "code": code, "how": how }));
             }
             NetEvent::Control(msg) => sh.on_control(msg),
-            NetEvent::Video { data, keyframe } => {
-                if video.try_send((data, keyframe)).is_err() {
+            NetEvent::Video { codec, data, keyframe } => {
+                if video.try_send((codec, data, keyframe)).is_err() {
                     let _ = sh.cmds.cmds.send(NetCmd::KeyframeRequest);
                 }
             }
@@ -379,22 +379,28 @@ fn event_loop(rx: stdmpsc::Receiver<NetEvent>, video: stdmpsc::SyncSender<(Bytes
     }
 }
 
-fn decode_loop(rx: stdmpsc::Receiver<(Bytes, bool)>, sh: Arc<Shared>) {
-    let mut dec = match Vp8Decoder::new() {
-        Ok(d) => d,
-        Err(e) => {
-            sh.queue.push(json!({ "t": "closed", "reason": format!("Decoder: {e:#}") }));
-            return;
-        }
-    };
+fn decode_loop(rx: stdmpsc::Receiver<(remvia_proto::VideoCodec, Bytes, bool)>, sh: Arc<Shared>) {
+    let mut dec: Option<VideoDecoder> = None;
     let mut need_key = true;
     let mut size = (0, 0);
-    while let Ok((data, key)) = rx.recv() {
+    while let Ok((codec, data, key)) = rx.recv() {
+        if dec.as_ref().is_none_or(|d| d.codec() != codec) {
+            match VideoDecoder::new(codec) {
+                Ok(d) => {
+                    dec = Some(d);
+                    need_key = true;
+                }
+                Err(e) => {
+                    sh.queue.push(json!({ "t": "closed", "reason": format!("Decoder: {e:#}") }));
+                    return;
+                }
+            }
+        }
         if need_key && !key {
             let _ = sh.cmds.cmds.send(NetCmd::KeyframeRequest);
             continue;
         }
-        match dec.decode(&data) {
+        match dec.as_mut().unwrap().decode(&data) {
             Ok(Some(img)) => {
                 need_key = false;
                 if (img.width, img.height) != size {

@@ -251,6 +251,7 @@ pub fn start(opts: StartOptions) {
                         bitrate_kbps: opts.bitrate_kbps,
                         max_width: 0,
                         control: true,
+                        codec: remvia_proto::VideoCodec::Vp8,
                     };
                     let service = crate::service::Options {
                         server: if cfg.server.is_none() { opts.server } else { None },
