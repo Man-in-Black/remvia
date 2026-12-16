@@ -537,6 +537,7 @@ pub struct Vp8Encoder {
     ctx: vpx_codec_ctx_t,
     width: usize,
     height: usize,
+    frame_duration_ms: u64,
 }
 
 // Der libvpx-Kontext wird nur von einem Thread gleichzeitig benutzt.
@@ -599,6 +600,7 @@ impl Vp8Encoder {
             ctx,
             width: width as usize,
             height: height as usize,
+            frame_duration_ms: (1000 / fps.max(1)).max(1) as u64,
         };
         // Schnellste Echtzeit-Stufe und Modus für Bildschirminhalte.
         enc.control(VP8E_SET_CPUUSED, -8)?;
@@ -644,7 +646,14 @@ impl Vp8Encoder {
 
         let flags = if force_keyframe { VPX_EFLAG_FORCE_KF } else { 0 };
         check!(
-            vpx_codec_encode(&mut self.ctx, &image, pts_ms, 1, flags as _, VPX_DL_REALTIME as _),
+            vpx_codec_encode(
+                &mut self.ctx,
+                &image,
+                pts_ms,
+                self.frame_duration_ms as _,
+                flags as _,
+                VPX_DL_REALTIME as _
+            ),
             "Kodierung"
         );
 

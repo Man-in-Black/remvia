@@ -28,17 +28,22 @@ use remvia_proto::{
     sdp_fingerprint, ActiveSession, AgentControl, AgentToServer, FileMessage, IceCandidate,
     IceServer, InputEvent, SessionId, ViewerControl, CONTROL_CHANNEL, FILE_CHANNEL, INPUT_CHANNEL,
 };
-use rtc::interceptor::Registry;
+use rtc::interceptor::{Interceptor, Packet, Registry, Slot, StreamInfo, TaggedPacket};
 use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors;
 use rtc::peer_connection::configuration::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_VP8};
 use rtc::peer_connection::configuration::RTCConfigurationBuilder;
 use rtc::peer_connection::sdp::RTCSessionDescription;
 use rtc::peer_connection::transport::RTCIceServer;
+use rtc::rtcp::payload_feedbacks::{
+    full_intra_request::FullIntraRequest, picture_loss_indication::PictureLossIndication,
+};
 use rtc::rtp_transceiver::rtp_sender::{
     RTCPFeedback, RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters,
     RTCRtpEncodingParameters, RtpCodecKind,
 };
+use rtc::sansio::Protocol;
+use rtc::shared::error::Error as RtcError;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
@@ -188,6 +193,66 @@ fn short(id: &str) -> &str {
     &id[..id.len().min(8)]
 }
 
+/// Beobachtet eingehendes RTCP und fordert bei PLI/FIR sofort ein neues
+/// Schlüsselbild an, damit sich das Bild nach Paketverlust rasch erholt.
+struct PliInterceptor {
+    keyframe: Arc<AtomicBool>,
+    read_queue: std::collections::VecDeque<TaggedPacket>,
+    write_queue: std::collections::VecDeque<TaggedPacket>,
+}
+
+impl PliInterceptor {
+    fn new(keyframe: Arc<AtomicBool>) -> Self {
+        Self {
+            keyframe,
+            read_queue: std::collections::VecDeque::new(),
+            write_queue: std::collections::VecDeque::new(),
+        }
+    }
+}
+
+impl Protocol<TaggedPacket, TaggedPacket, ()> for PliInterceptor {
+    type Rout = TaggedPacket;
+    type Wout = TaggedPacket;
+    type Eout = ();
+    type Error = RtcError;
+    type Time = Instant;
+
+    fn handle_read(&mut self, msg: TaggedPacket) -> std::result::Result<(), Self::Error> {
+        if let Packet::Rtcp(packets) = &msg.message.packet {
+            for pkt in packets {
+                if pkt.as_any().is::<PictureLossIndication>() || pkt.as_any().is::<FullIntraRequest>() {
+                    debug!("RTCP PLI/FIR empfangen – Schlüsselbild angefordert");
+                    self.keyframe.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
+        self.read_queue.push_back(msg);
+        Ok(())
+    }
+
+    fn poll_read(&mut self) -> Option<Self::Rout> {
+        self.read_queue.pop_front()
+    }
+
+    fn handle_write(&mut self, msg: TaggedPacket) -> std::result::Result<(), Self::Error> {
+        self.write_queue.push_back(msg);
+        Ok(())
+    }
+
+    fn poll_write(&mut self) -> Option<Self::Wout> {
+        self.write_queue.pop_front()
+    }
+}
+
+impl Interceptor for PliInterceptor {
+    fn bind_local_stream(&mut self, _info: &StreamInfo) {}
+    fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
+    fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
+    fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+}
+
 /// Gemeinsame Startparameter.
 pub struct Params {
     pub session_id: SessionId,
@@ -231,7 +296,9 @@ impl Session {
         };
         let mut media = MediaEngine::default();
         media.register_codec(video_codec.clone(), RtpCodecKind::Video)?;
-        let registry = register_default_interceptors(Registry::new(), &mut media)?;
+        let keyframe = Arc::new(AtomicBool::new(false));
+        let registry = register_default_interceptors(Registry::new(), &mut media)?
+            .with(Slot::from(12_500), PliInterceptor::new(keyframe.clone()));
 
         let config = RTCConfigurationBuilder::new()
             .with_ice_servers(
@@ -317,7 +384,7 @@ impl Session {
 
         let link: DynLink = Arc::new(WebRtcLink { control_dc, files_dc, track, sender });
         let id = p.session_id.clone();
-        Actor::spawn(p, link, gate, input_rx, Arc::new(AtomicBool::new(false)), agent_fp, None, ev_tx.clone(), ev_rx);
+        Actor::spawn(p, link, gate, input_rx, keyframe, agent_fp, None, ev_tx.clone(), ev_rx);
         Ok(Self { id, events: ev_tx, kind: Kind::WebRtc { pc } })
     }
 

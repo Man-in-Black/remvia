@@ -400,9 +400,10 @@ fn run_screen(settings: VideoSettings, ch: Channels, stop: &AtomicBool) -> Resul
                 VideoCommand::Clipboard(_) => {}
             }
         }
-        // Bei unverändertem Bildschirm kommen keine Bilder. Dann jede Sekunde
-        // das letzte Bild erneut senden, damit der Stream nicht einschläft.
-        let frame = capture.next_frame(Duration::from_secs(1))?;
+        // Bei unverändertem Bildschirm kommen keine Bilder. Alle 100 ms prüfen,
+        // ob ein Schlüsselbild (z. B. per RTCP PLI) angefordert wurde; sonst
+        // jede Sekunde das letzte Bild erneut senden, damit der Stream nicht einschläft.
+        let frame = capture.next_frame(Duration::from_millis(100))?;
         while let Some(ev) = capture.poll_event() {
             match ev {
                 CaptureEvent::Notice(text) => {
@@ -424,10 +425,14 @@ fn run_screen(settings: VideoSettings, ch: Channels, stop: &AtomicBool) -> Resul
         let frame = match frame {
             Some(f) => f,
             None => {
-                if let Some((w, h)) = dims {
-                    last_sent = Some(Instant::now());
-                    if !sink.push(&i420, w, h)? {
-                        break;
+                let due = last_sent.is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+                let kf = sink.keyframe.load(Ordering::Relaxed);
+                if due || kf {
+                    if let Some((w, h)) = dims {
+                        last_sent = Some(Instant::now());
+                        if !sink.push(&i420, w, h)? {
+                            break;
+                        }
                     }
                 }
                 continue;
