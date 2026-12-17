@@ -809,7 +809,11 @@ impl<'a> Injector<'a> {
                     return Ok(());
                 };
                 if down {
-                    self.pressed_keys.insert(key);
+                    // Linux/Wayland erzeugt Key-Repeat selbst im Compositor;
+                    // wiederholte down-Ereignisse vom Viewer ignorieren.
+                    if !self.pressed_keys.insert(key) {
+                        return Ok(());
+                    }
                 } else if !self.pressed_keys.remove(&key) {
                     return Ok(());
                 }

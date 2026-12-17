@@ -213,19 +213,24 @@ impl Injector {
             debug!("Unbekannte Taste: {code}");
             return;
         };
-        if down {
-            self.keys.insert(mac);
+        let repeat = if down {
+            !self.keys.insert(mac)
         } else if !self.keys.remove(&mac) {
             return;
-        }
-        self.send_key(mac, down);
+        } else {
+            false
+        };
+        self.send_key(mac, down, repeat);
     }
 
-    fn send_key(&self, mac: u16, down: bool) {
+    fn send_key(&self, mac: u16, down: bool, repeat: bool) {
         let Some(source) = self.source.clone() else { return };
         let ev = CGEvent::new_keyboard_event(source, mac, down);
         if let Ok(e) = &ev {
             e.set_flags(flags_for(&self.keys));
+            if repeat {
+                e.set_integer_value_field(EventField::KEYBOARD_EVENT_AUTOREPEAT, 1);
+            }
         }
         self.post(ev);
     }
@@ -247,7 +252,7 @@ impl Injector {
 
     pub fn release_all(&mut self) {
         for mac in std::mem::take(&mut self.keys) {
-            self.send_key(mac, false);
+            self.send_key(mac, false, false);
         }
         for code in std::mem::take(&mut self.buttons) {
             let button = match code {

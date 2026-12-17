@@ -783,9 +783,19 @@ impl Viewer {
         }
     }
 
+    /// Verhindert, dass egui bei aktivem Bild-Fokus Tab, Pfeiltasten oder Escape
+    /// für den eigenen Fokuswechsel abfängt statt sie an das ferne Gerät zu senden.
+    const CANVAS_FOCUS_FILTER: egui::EventFilter = egui::EventFilter {
+        tab: true,
+        horizontal_arrows: true,
+        vertical_arrows: true,
+        escape: true,
+    };
+
     fn handle_input(
         &mut self,
         ctx: &egui::Context,
+        canvas_id: egui::Id,
         rect: egui::Rect,
         hovered: bool,
         uv: egui::Rect,
@@ -794,7 +804,7 @@ impl Viewer {
         let events = ctx.input(|i| i.events.clone());
         let modifiers = ctx.input(|i| i.modifiers);
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
-        let typing_elsewhere = ctx.memory(|m| m.focused().is_some());
+        let typing_elsewhere = ctx.memory(|m| m.focused().is_some_and(|id| id != canvas_id));
         let keys_active = self.capture && focused && !typing_elsewhere;
 
         // Fläche der eingeblendeten Werkzeugleiste gehört nicht zum Bild.
@@ -852,13 +862,10 @@ impl Viewer {
                     };
                     self.input(&InputEvent::Wheel { dx: -delta.x * k, dy: -delta.y * k });
                 }
-                egui::Event::Key { key, physical_key, pressed, repeat, .. } if keys_active => {
-                    if repeat {
-                        continue;
-                    }
+                egui::Event::Key { key, physical_key, pressed, .. } if keys_active || !pressed => {
                     if let Some(code) = keys::code(physical_key.unwrap_or(key)) {
                         // Android: Zeichen kommen als Text (Belegung des Viewers).
-                        if self.android && keys::printable(code) && !modifiers.ctrl && !modifiers.command {
+                        if pressed && self.android && keys::printable(code) && !modifiers.ctrl && !modifiers.command {
                             continue;
                         }
                         self.key(code, pressed);
@@ -1423,13 +1430,18 @@ impl Viewer {
                     let resp = ui.interact(avail, egui::Id::unique(("bild-extra", mon.index)), egui::Sense::click_and_drag());
                     if resp.clicked() || resp.drag_started() {
                         self.capture = true;
-                        vp_ctx.memory_mut(|m| m.surrender_focus(m.focused().unwrap_or(egui::Id::NULL)));
+                        vp_ctx.memory_mut(|m| m.request_focus(resp.id));
+                    } else if ready && self.capture && vp_ctx.memory(|m| m.focused().is_none()) {
+                        vp_ctx.memory_mut(|m| m.request_focus(resp.id));
+                    }
+                    if vp_ctx.memory(|m| m.has_focus(resp.id)) {
+                        vp_ctx.memory_mut(|m| m.set_focus_lock_filter(resp.id, Self::CANVAS_FOCUS_FILTER));
                     }
                     if ready {
                         if resp.hovered() && !self.local_cursor {
                             vp_ctx.set_cursor_icon(egui::CursorIcon::None);
                         }
-                        self.handle_input(&vp_ctx, rect, resp.hovered(), slice.uv, win.bar_rect);
+                        self.handle_input(&vp_ctx, resp.id, rect, resp.hovered(), slice.uv, win.bar_rect);
                     }
                     if let Some(t) = win.fullscreen_since.filter(|_| win.fullscreen && win.bar_rect.is_none()) {
                         if t.elapsed() < FULLSCREEN_HINT {
@@ -1623,13 +1635,18 @@ impl eframe::App for Viewer {
             let resp = ui.interact(avail, egui::Id::unique("bild"), egui::Sense::click_and_drag());
             if resp.clicked() || resp.drag_started() {
                 self.capture = true;
-                ctx.memory_mut(|m| m.surrender_focus(m.focused().unwrap_or(egui::Id::NULL)));
+                ctx.memory_mut(|m| m.request_focus(resp.id));
+            } else if self.auth == Auth::Done && show_image && self.capture && ctx.memory(|m| m.focused().is_none()) {
+                ctx.memory_mut(|m| m.request_focus(resp.id));
+            }
+            if ctx.memory(|m| m.has_focus(resp.id)) {
+                ctx.memory_mut(|m| m.set_focus_lock_filter(resp.id, Self::CANVAS_FOCUS_FILTER));
             }
             if self.auth == Auth::Done && show_image {
                 if resp.hovered() && !self.local_cursor {
                     ctx.set_cursor_icon(egui::CursorIcon::None);
                 }
-                self.handle_input(&ctx, rect, resp.hovered(), main_uv, self.bar_rect);
+                self.handle_input(&ctx, resp.id, rect, resp.hovered(), main_uv, self.bar_rect);
             }
             if let Some(t) = self.fullscreen_since.filter(|_| self.fullscreen && self.bar_rect.is_none()) {
                 if t.elapsed() < FULLSCREEN_HINT {

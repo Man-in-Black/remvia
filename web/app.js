@@ -1192,9 +1192,9 @@ for (const el of [ui.video, ui.canvas]) {
 
   el.addEventListener("keydown", async (e) => {
     e.preventDefault();
-    if (e.repeat) return; // Wiederholung übernimmt das ferne System
+    if (e.repeat && (e.key === "Shift" || e.key === "Control" || e.key === "Alt" || e.key === "Meta")) return;
     // Vor Strg+V die lokale Zwischenablage übertragen.
-    if (e.code === "KeyV" && (e.ctrlKey || e.metaKey) && ui.clipToggle.checked) {
+    if (!e.repeat && e.code === "KeyV" && (e.ctrlKey || e.metaKey) && ui.clipToggle.checked) {
       await pushLocalClipboard();
     }
     // Android kennt keine Tastencodes: druckbare Zeichen als Text senden,
