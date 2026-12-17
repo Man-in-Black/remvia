@@ -276,36 +276,72 @@ async fn read_track(track: Arc<dyn TrackRemote>, out: Out) {
         H264(SampleBuilder<H264Packet>),
     }
     let mut builder: Option<Builder> = None;
+    let mut need_key = true;
+    let mut last_pli: Option<Instant> = None;
     while let Some(ev) = track.poll().await {
         if let TrackRemoteEvent::OnRtpPacket(pkt) = ev {
             let now = Instant::now();
+            let ssrc = pkt.header.ssrc;
             if builder.is_none() {
                 let is_h264 = track
-                    .codec(pkt.header.ssrc)
+                    .codec(ssrc)
                     .await
                     .map(|c| c.mime_type.eq_ignore_ascii_case(MIME_TYPE_H264))
                     .unwrap_or(pkt.header.payload_type == 102);
                 builder = Some(if is_h264 {
-                    Builder::H264(SampleBuilder::new(256, H264Packet::default(), 90000))
+                    Builder::H264(
+                        SampleBuilder::new(512, H264Packet::default(), 90000)
+                            .with_max_time_delay(Duration::from_millis(500)),
+                    )
                 } else {
-                    Builder::Vp8(SampleBuilder::new(128, Vp8Packet::default(), 90000))
+                    Builder::Vp8(
+                        SampleBuilder::new(512, Vp8Packet::default(), 90000)
+                            .with_max_time_delay(Duration::from_millis(500)),
+                    )
                 });
             }
-            match builder.as_mut().unwrap() {
+            let (codec, samples): (VideoCodec, Vec<_>) = match builder.as_mut().unwrap() {
                 Builder::Vp8(b) => {
                     b.push(now, pkt);
-                    while let Some(sample) = b.pop(now) {
-                        let keyframe = relay::is_vp8_keyframe(&sample.data);
-                        out.send(NetEvent::Video { codec: VideoCodec::Vp8, data: sample.data, keyframe });
+                    let mut list = Vec::new();
+                    while let Some(s) = b.pop(now) {
+                        list.push(s);
                     }
+                    (VideoCodec::Vp8, list)
                 }
                 Builder::H264(b) => {
                     b.push(now, pkt);
-                    while let Some(sample) = b.pop(now) {
-                        let keyframe = relay::is_h264_keyframe(&sample.data);
-                        out.send(NetEvent::Video { codec: VideoCodec::H264, data: sample.data, keyframe });
+                    let mut list = Vec::new();
+                    while let Some(s) = b.pop(now) {
+                        list.push(s);
                     }
+                    (VideoCodec::H264, list)
                 }
+            };
+            for sample in samples {
+                let keyframe = match codec {
+                    VideoCodec::Vp8 => relay::is_vp8_keyframe(&sample.data),
+                    VideoCodec::H264 => relay::is_h264_keyframe(&sample.data),
+                };
+                if sample.prev_dropped_packets > sample.prev_padding_packets && !keyframe {
+                    need_key = true;
+                }
+                if need_key && !keyframe {
+                    if last_pli.is_none_or(|t| t.elapsed() >= Duration::from_millis(250)) {
+                        last_pli = Some(now);
+                        let _ = track
+                            .write_rtcp(vec![Box::new(PictureLossIndication {
+                                sender_ssrc: 0,
+                                media_ssrc: ssrc,
+                            })])
+                            .await;
+                    }
+                    continue;
+                }
+                if keyframe {
+                    need_key = false;
+                }
+                out.send(NetEvent::Video { codec, data: sample.data, keyframe });
             }
         }
     }

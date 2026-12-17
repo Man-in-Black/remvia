@@ -323,8 +323,15 @@ fn test_backend(backend: &HwBackend) -> bool {
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn ffmpeg_cmd() -> Command {
+    #[cfg(target_os = "macos")]
+    let bin = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).is_file())
+        .unwrap_or("ffmpeg");
+    #[cfg(not(target_os = "macos"))]
+    let bin = "ffmpeg";
     #[allow(unused_mut)]
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = Command::new(bin);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

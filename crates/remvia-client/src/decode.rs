@@ -190,7 +190,14 @@ impl Default for H264Decoder {
 
 impl FfmpegH264 {
     fn start(width: usize, height: usize) -> Result<Self> {
-        let mut cmd = Command::new("ffmpeg");
+        #[cfg(target_os = "macos")]
+        let bin = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).is_file())
+            .unwrap_or("ffmpeg");
+        #[cfg(not(target_os = "macos"))]
+        let bin = "ffmpeg";
+        let mut cmd = Command::new(bin);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
