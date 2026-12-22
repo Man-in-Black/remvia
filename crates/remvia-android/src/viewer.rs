@@ -370,7 +370,7 @@ fn event_loop(rx: stdmpsc::Receiver<NetEvent>, video: stdmpsc::SyncSender<(remvi
                 }
             }
             // Dateiübertragung bietet die App (noch) nicht an.
-            NetEvent::FileText(_) | NetEvent::FileData(_) => {}
+            NetEvent::FileText(_) | NetEvent::FileData(_) | NetEvent::Audio(_) => {}
             NetEvent::Closed(reason) => {
                 sh.queue.push(json!({ "t": "closed", "reason": reason }));
                 break;

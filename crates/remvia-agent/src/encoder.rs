@@ -36,10 +36,11 @@ impl VideoEncoder {
         height: u32,
         fps: u32,
         bitrate_kbps: u32,
+        low_latency: bool,
     ) -> Result<Self> {
         match codec {
-            VideoCodec::H264 => Ok(Self::H264(H264HwEncoder::new(width, height, fps, bitrate_kbps)?)),
-            VideoCodec::Vp8 => Ok(Self::Vp8(Vp8Encoder::new(width, height, fps, bitrate_kbps)?)),
+            VideoCodec::H264 => Ok(Self::H264(H264HwEncoder::new(width, height, fps, bitrate_kbps, low_latency)?)),
+            VideoCodec::Vp8 => Ok(Self::Vp8(Vp8Encoder::new(width, height, fps, bitrate_kbps, low_latency)?)),
         }
     }
 
@@ -103,10 +104,17 @@ impl HwBackend {
         }
     }
 
-    fn codec_args(&self, fps: u32, bitrate_kbps: u32) -> Vec<String> {
-        let gop = (fps.max(1) * 2).to_string();
+    fn codec_args(&self, fps: u32, bitrate_kbps: u32, low_latency: bool) -> Vec<String> {
+        let gop = (fps.max(1) * if low_latency { 4 } else { 2 }).to_string();
         let br = format!("{bitrate_kbps}k");
-        let buf = format!("{}k", bitrate_kbps.max(500));
+        // Im Echtzeit-Modus enger VBV-Puffer (~2 Frames), damit der Encoder
+        // keine Latenz aufbaut.
+        let buf_kbps = if low_latency {
+            ((bitrate_kbps * 2) / fps.max(1)).max(200)
+        } else {
+            bitrate_kbps.max(500)
+        };
+        let buf = format!("{buf_kbps}k");
         match self {
             #[cfg(target_os = "linux")]
             Self::Vaapi { device } => vec![
@@ -312,7 +320,7 @@ fn test_backend(backend: &HwBackend) -> bool {
         "-i",
         "color=c=black:s=64x64:r=30:d=0.04",
     ]);
-    cmd.args(backend.codec_args(30, 500));
+    cmd.args(backend.codec_args(30, 500, false));
     cmd.args(["-bsf:v", "h264_metadata=aud=insert", "-f", "h264", "-"]);
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     match cmd.output() {
@@ -353,13 +361,13 @@ pub struct H264HwEncoder {
 }
 
 impl H264HwEncoder {
-    pub fn new(width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Result<Self> {
+    pub fn new(width: u32, height: u32, fps: u32, bitrate_kbps: u32, low_latency: bool) -> Result<Self> {
         if !width.is_multiple_of(2) || !height.is_multiple_of(2) || width == 0 || height == 0 {
             bail!("Auflösung {width}x{height} muss gerade und > 0 sein");
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
-            let _ = (fps, bitrate_kbps);
+            let _ = (fps, bitrate_kbps, low_latency);
             bail!("Hardware-H.264 wird auf dieser Plattform nicht unterstützt");
         }
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -367,10 +375,11 @@ impl H264HwEncoder {
             let backend = hw_h264_backend()
                 .context("Kein Hardware-H.264-Encoder verfügbar")?;
             let mut cmd = ffmpeg_cmd();
+            cmd.args(["-hide_banner", "-loglevel", "error"]);
+            if low_latency {
+                cmd.args(["-fflags", "nobuffer", "-flags", "low_delay"]);
+            }
             cmd.args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
                 "-f",
                 "rawvideo",
                 "-pix_fmt",
@@ -382,7 +391,7 @@ impl H264HwEncoder {
                 "-i",
                 "pipe:0",
             ]);
-            cmd.args(backend.codec_args(fps, bitrate_kbps));
+            cmd.args(backend.codec_args(fps, bitrate_kbps, low_latency));
             cmd.args([
                 "-bsf:v",
                 "h264_metadata=aud=insert",
@@ -561,7 +570,7 @@ macro_rules! check {
 
 impl Vp8Encoder {
     /// `bitrate_kbps`: Zielbitrate, `fps`: erwartete Bildrate.
-    pub fn new(width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Result<Self> {
+    pub fn new(width: u32, height: u32, fps: u32, bitrate_kbps: u32, low_latency: bool) -> Result<Self> {
         if !width.is_multiple_of(2) || !height.is_multiple_of(2) || width == 0 || height == 0 {
             bail!("Auflösung {width}x{height} muss gerade und > 0 sein");
         }
@@ -589,13 +598,13 @@ impl Vp8Encoder {
         cfg.rc_max_quantizer = 56;
         cfg.rc_undershoot_pct = 50;
         cfg.rc_overshoot_pct = 50;
-        cfg.rc_buf_sz = 1000;
-        cfg.rc_buf_initial_sz = 500;
-        cfg.rc_buf_optimal_sz = 600;
+        cfg.rc_buf_sz = if low_latency { 120 } else { 1000 };
+        cfg.rc_buf_initial_sz = if low_latency { 60 } else { 500 };
+        cfg.rc_buf_optimal_sz = if low_latency { 80 } else { 600 };
         cfg.rc_dropframe_thresh = 0;
         // Regelmäßige Keyframes, damit sich ein Bild nach Paketverlust erholt.
         cfg.kf_mode = vpx_kf_mode::VPX_KF_AUTO;
-        cfg.kf_max_dist = fps.max(1) * 3;
+        cfg.kf_max_dist = fps.max(1) * if low_latency { 5 } else { 3 };
 
         let mut ctx = unsafe { MaybeUninit::<vpx_codec_ctx_t>::zeroed().assume_init() };
         check!(
@@ -610,7 +619,7 @@ impl Vp8Encoder {
             frame_duration_ms: (1000 / fps.max(1)).max(1) as u64,
         };
         // Schnellste Echtzeit-Stufe und Modus für Bildschirminhalte.
-        enc.control(VP8E_SET_CPUUSED, -8)?;
+        enc.control(VP8E_SET_CPUUSED, if low_latency { -10 } else { -8 })?;
         enc.control(VP8E_SET_STATIC_THRESHOLD, 1)?;
         enc.control(VP8E_SET_SCREEN_CONTENT_MODE, 1)?;
         Ok(enc)
@@ -700,7 +709,7 @@ mod tests {
     #[test]
     fn encodes_a_keyframe() {
         let (w, h) = (64u32, 48u32);
-        let mut enc = Vp8Encoder::new(w, h, 30, 500).unwrap();
+        let mut enc = Vp8Encoder::new(w, h, 30, 500, false).unwrap();
         let frame = vec![128u8; (w * h * 3 / 2) as usize];
         let packets = enc.encode(&frame, 0, true).unwrap();
         assert!(!packets.is_empty());
@@ -731,7 +740,7 @@ mod tests {
             return;
         }
         let (w, h) = (128u32, 96u32);
-        let mut enc = H264HwEncoder::new(w, h, 30, 1000).unwrap();
+        let mut enc = H264HwEncoder::new(w, h, 30, 1000, false).unwrap();
         let frame = vec![128u8; (w * h * 3 / 2) as usize];
         let mut got = Vec::new();
         for _ in 0..5 {

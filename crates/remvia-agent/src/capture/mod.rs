@@ -51,16 +51,31 @@ impl InputQueue {
     }
 
     fn latest(&mut self, mut ev: InputEvent) -> InputEvent {
-        if !matches!(ev, InputEvent::MouseMove { .. }) {
-            return ev;
-        }
-        while let Ok(n) = self.rx.try_recv() {
-            if matches!(n, InputEvent::MouseMove { .. }) {
-                ev = n;
-            } else {
-                self.next = Some(n);
-                break;
+        match &mut ev {
+            InputEvent::MouseMove { .. } => {
+                while let Ok(n) = self.rx.try_recv() {
+                    if matches!(n, InputEvent::MouseMove { .. }) {
+                        ev = n;
+                    } else {
+                        self.next = Some(n);
+                        break;
+                    }
+                }
             }
+            InputEvent::MouseMoveRel { dx, dy } => {
+                // Aufgestaute relative Bewegungen summieren statt verwerfen, damit
+                // Kameradrehungen exakt bleiben.
+                while let Ok(n) = self.rx.try_recv() {
+                    if let InputEvent::MouseMoveRel { dx: ndx, dy: ndy } = n {
+                        *dx += ndx;
+                        *dy += ndy;
+                    } else {
+                        self.next = Some(n);
+                        break;
+                    }
+                }
+            }
+            _ => {}
         }
         ev
     }

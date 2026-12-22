@@ -105,6 +105,7 @@ struct SessionInfo {
     files: bool,
     codec: remvia_proto::VideoCodec,
     resolution_change: bool,
+    audio: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -239,6 +240,10 @@ pub struct Viewer {
     key_tx: stdmpsc::Sender<(String, u32, [u8; 32])>,
     info: Option<SessionInfo>,
     quality: usize,
+    realtime: bool,
+    audio_on: bool,
+    audio_player: Option<remvia_client::audio::AudioPlayer>,
+    pointer_lock: bool,
     // Eingaben
     capture: bool,
     /// Ziel ist Android: druckbare Zeichen als Text statt als Tastencode.
@@ -294,8 +299,8 @@ impl Viewer {
             notify.clone(),
         );
 
-        // Decoder-Thread
-        let (video_tx, video_rx) = stdmpsc::sync_channel::<(remvia_proto::VideoCodec, bytes::Bytes, bool)>(8);
+        // Decoder-Thread (kleine Warteschlange für minimale Latenz)
+        let (video_tx, video_rx) = stdmpsc::sync_channel::<(remvia_proto::VideoCodec, bytes::Bytes, bool)>(2);
         let frame = Arc::new(Mutex::new(None));
         {
             let frame = frame.clone();
@@ -346,6 +351,10 @@ impl Viewer {
             ctx: cc.egui_ctx.clone(),
             remember: true,
             quality: 0,
+            realtime: false,
+            audio_on: false,
+            audio_player: None,
+            pointer_lock: false,
             hostname: opts.title.clone().unwrap_or_default(),
             opts,
             store,
@@ -412,6 +421,60 @@ impl Viewer {
         }
         if let Ok(t) = serde_json::to_string(ev) {
             let _ = self.net.cmds.send(NetCmd::Input(t));
+        }
+    }
+
+    fn input_fast(&self, ev: &InputEvent) {
+        if self.auth != Auth::Done || !self.info.as_ref().is_some_and(|i| i.control) {
+            return;
+        }
+        if let Ok(t) = serde_json::to_string(ev) {
+            let _ = self.net.cmds.send(NetCmd::InputFast(t));
+        }
+    }
+
+    fn set_audio(&mut self, enabled: bool) {
+        if enabled {
+            if self.audio_player.is_none() {
+                match remvia_client::audio::AudioPlayer::start() {
+                    Ok(p) => self.audio_player = Some(p),
+                    Err(e) => {
+                        eprintln!("[viewer] Audio-Wiedergabe fehlgeschlagen: {e:#}");
+                        self.status = format!("Audio nicht verfügbar: {e}");
+                        self.audio_on = false;
+                        return;
+                    }
+                }
+            }
+            self.audio_on = true;
+        } else {
+            self.audio_on = false;
+            self.audio_player = None;
+        }
+        self.ctrl(&ViewerControl::SetAudio { enabled: self.audio_on });
+    }
+
+    fn set_realtime(&mut self, enabled: bool) {
+        self.realtime = enabled;
+        self.ctrl(&ViewerControl::SetRealtime { enabled });
+        if enabled && self.info.as_ref().is_some_and(|i| i.audio) && !self.audio_on {
+            self.set_audio(true);
+        }
+    }
+
+    fn set_pointer_lock(&mut self, ctx: &egui::Context, enabled: bool) {
+        if self.pointer_lock == enabled {
+            return;
+        }
+        self.pointer_lock = enabled;
+        ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(if enabled {
+            egui::CursorGrab::Locked
+        } else {
+            egui::CursorGrab::None
+        }));
+        ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(!enabled));
+        if enabled {
+            self.capture = true;
         }
     }
 
@@ -547,9 +610,17 @@ impl Viewer {
                         let _ = self.net.cmds.send(NetCmd::KeyframeRequest);
                     }
                 }
+                NetEvent::Audio(pkt) => {
+                    if let Some(p) = &self.audio_player {
+                        p.push(pkt);
+                    }
+                }
                 NetEvent::Closed(reason) => {
                     eprintln!("[viewer] Sitzung beendet: {reason}");
                     self.release_all();
+                    self.set_pointer_lock(ctx, false);
+                    self.audio_player = None;
+                    self.audio_on = false;
                     self.exit_multi_window();
                     self.closed = Some(reason);
                 }
@@ -594,9 +665,9 @@ impl Viewer {
                     self.closed = Some(message.unwrap_or_else(|| "Zugriff verweigert".into()));
                 }
             }
-            AgentControl::SessionInfo { monitors, monitor, control, clipboard, files, codec, resolution_change } => {
+            AgentControl::SessionInfo { monitors, monitor, control, clipboard, files, codec, resolution_change, audio } => {
                 let was_multi = self.multi_window;
-                self.info = Some(SessionInfo { monitors, monitor, control, clipboard, files, codec, resolution_change });
+                self.info = Some(SessionInfo { monitors, monitor, control, clipboard, files, codec, resolution_change, audio });
                 if was_multi {
                     self.sync_extra_windows(true);
                 }
@@ -779,7 +850,7 @@ impl Viewer {
     fn send_move(&mut self, pos: (f32, f32)) {
         if self.last_pos != Some(pos) {
             self.last_pos = Some(pos);
-            self.input(&InputEvent::MouseMove { x: pos.0, y: pos.1 });
+            self.input_fast(&InputEvent::MouseMove { x: pos.0, y: pos.1 });
         }
     }
 
@@ -826,19 +897,25 @@ impl Viewer {
         // Mausbewegungen eines Bildes zur letzten zusammenfassen: eine hochfrequente
         // Maus erzeugt sonst viele Ereignisse, die das Gerät einzeln abarbeitet.
         let mut moved: Option<(f32, f32)> = None;
+        let mut rel_move = egui::Vec2::ZERO;
         for ev in events {
             match ev {
-                egui::Event::PointerMoved(p) if on_image(p) => moved = Some(norm(p)),
+                egui::Event::MouseMoved(delta) if self.pointer_lock => {
+                    rel_move += delta;
+                }
+                egui::Event::PointerMoved(p) if !self.pointer_lock && on_image(p) => moved = Some(norm(p)),
                 egui::Event::PointerButton { pos, button, pressed, .. } => {
-                    if pressed && !on_image(pos) {
+                    if pressed && !self.pointer_lock && !on_image(pos) {
                         continue;
                     }
                     if pressed {
                         moved = None;
                         self.capture = true;
-                        let (x, y) = norm(pos);
-                        self.last_pos = Some((x, y));
-                        self.input(&InputEvent::MouseMove { x, y });
+                        if !self.pointer_lock {
+                            let (x, y) = norm(pos);
+                            self.last_pos = Some((x, y));
+                            self.input(&InputEvent::MouseMove { x, y });
+                        }
                     } else if let Some(m) = moved.take() {
                         self.send_move(m);
                     }
@@ -851,7 +928,7 @@ impl Viewer {
                     };
                     self.input(&InputEvent::MouseButton { button: b, down: pressed });
                 }
-                egui::Event::MouseWheel { unit, delta, .. } if hovered => {
+                egui::Event::MouseWheel { unit, delta, .. } if hovered || self.pointer_lock => {
                     if let Some(m) = moved.take() {
                         self.send_move(m);
                     }
@@ -861,6 +938,9 @@ impl Viewer {
                         egui::MouseWheelUnit::Page => 800.0,
                     };
                     self.input(&InputEvent::Wheel { dx: -delta.x * k, dy: -delta.y * k });
+                }
+                egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } if self.pointer_lock => {
+                    self.set_pointer_lock(ctx, false);
                 }
                 egui::Event::Key { key, physical_key, pressed, .. } if keys_active || !pressed => {
                     if let Some(code) = keys::code(physical_key.unwrap_or(key)) {
@@ -884,9 +964,15 @@ impl Viewer {
                     }
                     self.tap("KeyV");
                 }
-                egui::Event::WindowFocused(false) => self.release_all(),
+                egui::Event::WindowFocused(false) => {
+                    self.release_all();
+                    self.set_pointer_lock(ctx, false);
+                }
                 _ => {}
             }
+        }
+        if rel_move != egui::Vec2::ZERO {
+            self.input_fast(&InputEvent::MouseMoveRel { dx: rel_move.x, dy: rel_move.y });
         }
         if let Some(m) = moved {
             self.send_move(m);
@@ -959,7 +1045,7 @@ impl Viewer {
                     self.toggle_fullscreen(ui.ctx());
                 }
                 let Some(info) = &self.info else { return };
-                let (monitors, current, control, clip, files, codec, res_change) = (
+                let (monitors, current, control, clip, files, codec, res_change, audio) = (
                     info.monitors.clone(),
                     info.monitor,
                     info.control,
@@ -967,7 +1053,35 @@ impl Viewer {
                     info.files,
                     info.codec,
                     info.resolution_change,
+                    info.audio,
                 );
+
+                let rt_kind = if self.realtime { Kind::Active } else { Kind::Secondary };
+                if theme::small_button(ui, "⚡ Echtzeit", rt_kind)
+                    .on_hover_text("Echtzeit-Modus wie Parsec (60 fps, hohe Bitrate, minimale Latenz)")
+                    .clicked()
+                {
+                    self.set_realtime(!self.realtime);
+                }
+                if audio {
+                    let a_label = if self.audio_on { "🔊 Audio" } else { "🔇 Audio" };
+                    let a_kind = if self.audio_on { Kind::Active } else { Kind::Secondary };
+                    if theme::small_button(ui, a_label, a_kind)
+                        .on_hover_text("System-Audio vom Gerät wiedergeben")
+                        .clicked()
+                    {
+                        self.set_audio(!self.audio_on);
+                    }
+                }
+                if control {
+                    let pl_kind = if self.pointer_lock { Kind::Active } else { Kind::Secondary };
+                    if theme::small_button(ui, "🎯 Mausfang", pl_kind)
+                        .on_hover_text("Relative Maus für 3D-Apps & Spiele (Esc zum Beenden)")
+                        .clicked()
+                    {
+                        self.set_pointer_lock(ui.ctx(), !self.pointer_lock);
+                    }
+                }
 
                 let chat = if self.unread > 0 { format!("Chat · {}", self.unread) } else { "Chat".into() };
                 let kind = if self.panel == Panel::Chat { Kind::Active } else { Kind::Secondary };

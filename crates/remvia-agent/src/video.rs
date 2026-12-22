@@ -52,6 +52,8 @@ pub enum VideoCommand {
     SelectMonitor(u32),
     /// Bildrate und Bitrate ändern (Werte bereits begrenzt).
     SetQuality { fps: u32, bitrate_kbps: u32 },
+    /// Echtzeit-/Low-Latency-Modus (60 fps, hohe Bitrate, minimaler Puffer) umschalten.
+    SetRealtime(bool),
     /// Ziel-Auflösung ändern oder virtuelles Display aktivieren (0×0 = zurücksetzen).
     SetResolution { width: u32, height: u32, virtual_display: bool },
     /// Zwischenablage im Helfer (Dienstmodus); die lokale Pipeline ignoriert
@@ -178,6 +180,8 @@ impl Drop for VideoPipeline {
 /// Auflösungswechsel neu an.
 struct Sink<'a> {
     settings: VideoSettings,
+    saved_quality: (u32, u32),
+    low_latency: bool,
     tx: &'a mpsc::Sender<EncodedFrame>,
     keyframe: Arc<AtomicBool>,
     encoder: Option<VideoEncoder>,
@@ -191,6 +195,8 @@ impl<'a> Sink<'a> {
     fn new(settings: VideoSettings, tx: &'a mpsc::Sender<EncodedFrame>, keyframe: Arc<AtomicBool>) -> Self {
         let now = Instant::now();
         Self {
+            saved_quality: (settings.fps, settings.bitrate_kbps),
+            low_latency: false,
             settings,
             tx,
             keyframe,
@@ -216,8 +222,11 @@ impl<'a> Sink<'a> {
                 .is_none_or(|e| e.width() != width || e.height() != height);
         if needs_new {
             info!(
-                "Encoder ({:?}): {width}x{height} @ {} fps, {} kbit/s",
-                self.settings.codec, self.settings.fps, self.settings.bitrate_kbps
+                "Encoder ({:?}{}): {width}x{height} @ {} fps, {} kbit/s",
+                self.settings.codec,
+                if self.low_latency { ", Echtzeit" } else { "" },
+                self.settings.fps,
+                self.settings.bitrate_kbps
             );
             self.encoder = Some(VideoEncoder::new(
                 self.settings.codec,
@@ -225,6 +234,7 @@ impl<'a> Sink<'a> {
                 height as u32,
                 self.settings.fps,
                 self.settings.bitrate_kbps,
+                self.low_latency,
             )?);
             self.encoder_created = Instant::now();
         }
@@ -255,9 +265,29 @@ impl<'a> Sink<'a> {
 
     /// Neue Qualität; der Encoder wird beim nächsten Bild neu angelegt.
     fn set_quality(&mut self, fps: u32, bitrate_kbps: u32) {
-        self.settings.fps = fps;
-        self.settings.bitrate_kbps = bitrate_kbps;
+        self.saved_quality = (fps, bitrate_kbps);
+        if !self.low_latency {
+            self.settings.fps = fps;
+            self.settings.bitrate_kbps = bitrate_kbps;
+            self.encoder = None;
+        }
+    }
+
+    /// Echtzeit-/Low-Latency-Modus umschalten; liefert die aktive Ziel-FPS.
+    fn set_realtime(&mut self, enabled: bool) -> u32 {
+        if self.low_latency == enabled {
+            return self.settings.fps;
+        }
+        self.low_latency = enabled;
+        if enabled {
+            self.settings.fps = 60;
+            self.settings.bitrate_kbps = 16_000;
+        } else {
+            self.settings.fps = self.saved_quality.0;
+            self.settings.bitrate_kbps = self.saved_quality.1;
+        }
         self.encoder = None;
+        self.settings.fps
     }
 }
 
@@ -373,7 +403,12 @@ fn run_screen(settings: VideoSettings, ch: Channels, stop: &AtomicBool) -> Resul
                 },
                 VideoCommand::SetQuality { fps, bitrate_kbps } => {
                     sink.set_quality(fps, bitrate_kbps);
+                    min_interval = Duration::from_secs(1) / sink.settings.fps.max(1);
+                }
+                VideoCommand::SetRealtime(enabled) => {
+                    let fps = sink.set_realtime(enabled);
                     min_interval = Duration::from_secs(1) / fps.max(1);
+                    last_sent = None;
                 }
                 VideoCommand::SetResolution { width, height, virtual_display } => {
                     match capture.set_resolution(width, height, virtual_display) {
@@ -403,7 +438,12 @@ fn run_screen(settings: VideoSettings, ch: Channels, stop: &AtomicBool) -> Resul
         // Bei unverändertem Bildschirm kommen keine Bilder. Alle 100 ms prüfen,
         // ob ein Schlüsselbild (z. B. per RTCP PLI) angefordert wurde; sonst
         // jede Sekunde das letzte Bild erneut senden, damit der Stream nicht einschläft.
-        let frame = capture.next_frame(Duration::from_millis(100))?;
+        let wait = if sink.low_latency {
+            Duration::from_millis(16)
+        } else {
+            Duration::from_millis(100)
+        };
+        let frame = capture.next_frame(wait)?;
         while let Some(ev) = capture.poll_event() {
             match ev {
                 CaptureEvent::Notice(text) => {
@@ -501,7 +541,7 @@ mod tests {
             .map(|k| (0..w * h * 4).map(|i| (i as u8).wrapping_mul(7).wrapping_add(k * 31)).collect())
             .collect();
         let mut i420 = Vec::new();
-        let mut enc = crate::encoder::Vp8Encoder::new(1920, 1080, 30, 4000).unwrap();
+        let mut enc = crate::encoder::Vp8Encoder::new(1920, 1080, 30, 4000, false).unwrap();
         let n = 30;
         let (mut t_conv, mut t_enc) = (Duration::ZERO, Duration::ZERO);
         for i in 0..n {

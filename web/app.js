@@ -36,6 +36,9 @@ const ui = {
   resolution: $("resolution-select"),
   keys: $("keys-select"),
   quality: $("quality-select"),
+  btnRealtime: $("btn-realtime"),
+  btnAudio: $("btn-audio"),
+  btnPointerLock: $("btn-pointer-lock"),
   clipWrap: $("clip-wrap"),
   clipToggle: $("clip-toggle"),
   typeClip: $("type-clip"),
@@ -44,6 +47,7 @@ const ui = {
   chatBadge: $("chat-badge"),
   disconnect: $("disconnect"),
   video: $("screen"),
+  audio: $("remote-audio"),
   hint: $("stage-hint"),
   auth: $("auth"),
   authTitle: $("auth-title"),
@@ -146,7 +150,7 @@ async function authResponse(password, saltHex, iterations, message) {
 
 // ---------------------------------------------------------------- Relay
 
-const RELAY = { CONTROL: 1, INPUT: 2, FILE_TEXT: 3, FILE_DATA: 4, VIDEO: 5, KEYFRAME_REQUEST: 6 };
+const RELAY = { CONTROL: 1, INPUT: 2, FILE_TEXT: 3, FILE_DATA: 4, VIDEO: 5, KEYFRAME_REQUEST: 6, AUDIO: 7 };
 const VIDEO_KEYFRAME = 1;
 const VIDEO_LAST = 2;
 const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
@@ -430,12 +434,23 @@ function startSession({ session_id, device, ice_servers }) {
     clipLast: null,
     dir: null,
     download: null,
+    realtime: false,
+    audioOn: false,
+    audioCtx: null,
+    audioDec: null,
+    audioNextTime: 0,
   };
   pendingPassword = "";
 
   if (pc) {
     pc.ontrack = (ev) => {
-      ui.video.srcObject = ev.streams[0] ?? new MediaStream([ev.track]);
+      if (ev.track.kind === "audio") {
+        ui.audio.srcObject = new MediaStream([ev.track]);
+        ui.audio.muted = !current?.audioOn;
+      } else {
+        ui.video.srcObject = new MediaStream([ev.track]);
+      }
+      if (current?.realtime) applyReceiverLatency(pc, true);
     };
     pc.ondatachannel = (ev) => setupChannel(ev.channel);
     pc.onicecandidate = (ev) => {
@@ -457,7 +472,12 @@ function startSession({ session_id, device, ice_servers }) {
   ui.hint.hidden = false;
   ui.secure.hidden = true;
   ui.stats.textContent = "";
-  for (const el of [ui.monitor, ui.keys, ui.quality, ui.clipWrap, ui.typeClip, ui.btnFiles, ui.btnChat]) el.hidden = true;
+  for (const el of [ui.monitor, ui.keys, ui.quality, ui.btnRealtime, ui.btnAudio, ui.btnPointerLock, ui.clipWrap, ui.typeClip, ui.btnFiles, ui.btnChat]) el.hidden = true;
+  ui.btnRealtime.classList.remove("active");
+  ui.btnAudio.classList.remove("active");
+  ui.btnAudio.textContent = "🔇 Audio";
+  ui.btnPointerLock.classList.remove("active");
+  ui.quality.disabled = false;
   ui.clipToggle.checked = false;
   ui.chatLog.replaceChildren();
   ui.transfers.replaceChildren();
@@ -521,7 +541,55 @@ function onRelayFrame(kind, data) {
       return onFileMessage(data.slice().buffer);
     case RELAY.VIDEO:
       return onRelayVideo(data);
+    case RELAY.AUDIO:
+      return onRelayAudio(data);
   }
+}
+
+function onRelayAudio(data) {
+  if (!current?.audioOn || typeof AudioDecoder === "undefined") return;
+  if (!current.audioCtx) {
+    current.audioCtx = new AudioContext({ sampleRate: 48000, latencyHint: "interactive" });
+    current.audioNextTime = 0;
+  }
+  if (!current.audioDec || current.audioDec.state === "closed") {
+    current.audioDec = new AudioDecoder({
+      output: (audioData) => {
+        const ctx = current?.audioCtx;
+        if (!ctx || !current?.audioOn) {
+          audioData.close();
+          return;
+        }
+        const chs = audioData.numberOfChannels;
+        const frames = audioData.numberOfFrames;
+        const buf = ctx.createBuffer(chs, frames, audioData.sampleRate);
+        for (let ch = 0; ch < chs; ch++) {
+          const plane = new Float32Array(frames);
+          audioData.copyTo(plane, { planeIndex: ch, format: "f32-planar" });
+          buf.copyToChannel(plane, ch);
+        }
+        audioData.close();
+        const src = ctx.createBufferSource();
+        src.buffer = buf;
+        src.connect(ctx.destination);
+        const now = ctx.currentTime;
+        if (current.audioNextTime < now || current.audioNextTime > now + 0.15) {
+          current.audioNextTime = now + 0.02;
+        }
+        src.start(current.audioNextTime);
+        current.audioNextTime += buf.duration;
+      },
+      error: (e) => console.warn("AudioDecoder:", e),
+    });
+    current.audioDec.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: 2 });
+  }
+  try {
+    current.audioDec.decode(new EncodedAudioChunk({
+      type: "key",
+      timestamp: Math.round(performance.now() * 1000),
+      data,
+    }));
+  } catch { /* einzelnes Paket überspringen */ }
 }
 
 function requestKeyframe() {
@@ -580,17 +648,22 @@ async function onRemoteIce(candidate) {
 
 function endSession(reason) {
   if (!current) return;
-  const { pc, id, statsTimer, iceTimer, relay, video } = current;
+  const { pc, id, statsTimer, iceTimer, relay, video, audioDec, audioCtx } = current;
   clearInterval(statsTimer);
   clearTimeout(iceTimer);
   releaseAllKeys();
+  if (document.pointerLockElement) document.exitPointerLock?.();
   send({ type: "disconnect", session_id: id });
   pc?.close();
   if (relay) relay.failed = true;
   if (video?.decoder && video.decoder.state !== "closed") video.decoder.close();
+  if (audioDec && audioDec.state !== "closed") audioDec.close();
+  if (audioCtx) audioCtx.close().catch(() => {});
   for (const ch of Object.values(current.ch)) if (ch instanceof RelayChannel) ch.readyState = "closed";
   current = null;
   ui.video.srcObject = null;
+  ui.audio.srcObject = null;
+  ui.audio.muted = true;
   ui.resolution.value = "original";
   ui.resolution.hidden = true;
   ui.auth.hidden = true;
@@ -798,6 +871,9 @@ function onSessionInfo(info) {
   ui.quality.hidden = false;
   ui.quality.value = store.get("remvia.quality") || "balanced";
   if (ui.quality.value !== "balanced") applyQuality();
+  ui.btnRealtime.hidden = false;
+  ui.btnAudio.hidden = !info.audio;
+  ui.btnPointerLock.hidden = !info.control || !document.documentElement.requestPointerLock;
   ui.clipWrap.hidden = !info.clipboard || !secureContext;
   ui.typeClip.hidden = !info.control;
   ui.btnFiles.hidden = !info.files;
@@ -845,6 +921,63 @@ ui.quality.onchange = () => {
   applyQuality();
   surface().focus();
 };
+
+function applyReceiverLatency(pc, lowLatency) {
+  if (!pc) return;
+  for (const r of pc.getReceivers()) {
+    try {
+      if ("playoutDelayHint" in r) r.playoutDelayHint = lowLatency ? 0 : null;
+      if ("jitterBufferTarget" in r) r.jitterBufferTarget = lowLatency ? 0 : null;
+    } catch { /* Browser unterstützt Eigenschaft nicht */ }
+  }
+}
+
+function setAudio(enabled) {
+  if (!current) return;
+  current.audioOn = enabled;
+  ui.btnAudio.classList.toggle("active", enabled);
+  ui.btnAudio.textContent = enabled ? "🔊 Audio" : "🔇 Audio";
+  ui.audio.muted = !enabled;
+  if (enabled) {
+    ui.audio.play?.().catch(() => {});
+    current.audioCtx?.resume?.().catch(() => {});
+  }
+  ctrl({ type: "set_audio", enabled });
+}
+
+function setRealtime(enabled) {
+  if (!current) return;
+  current.realtime = enabled;
+  ui.btnRealtime.classList.toggle("active", enabled);
+  ui.quality.disabled = enabled;
+  applyReceiverLatency(current.pc, enabled);
+  ctrl({ type: "set_realtime", enabled });
+  if (enabled && current.info?.audio && !current.audioOn) {
+    setAudio(true);
+  }
+  toast(enabled ? "⚡ Echtzeit-Modus aktiv (60 fps, niedrige Latenz)" : "Echtzeit-Modus beendet");
+  surface().focus();
+}
+
+ui.btnRealtime.onclick = () => setRealtime(!current?.realtime);
+ui.btnAudio.onclick = () => {
+  setAudio(!current?.audioOn);
+  surface().focus();
+};
+ui.btnPointerLock.onclick = () => {
+  const el = surface();
+  if (document.pointerLockElement) {
+    document.exitPointerLock?.();
+  } else {
+    el?.requestPointerLock?.();
+    el?.focus();
+  }
+};
+document.addEventListener("pointerlockchange", () => {
+  const locked = !!document.pointerLockElement;
+  ui.btnPointerLock.classList.toggle("active", locked);
+  if (locked) toast("🎯 Mausfang aktiv – Esc zum Beenden");
+});
 
 // Sondertasten: Tasten nacheinander drücken und rückwärts loslassen.
 const COMBOS = {
@@ -1144,6 +1277,13 @@ function sendInput(ev) {
   if (ch?.readyState === "open") ch.send(JSON.stringify(ev));
 }
 
+function sendInputFast(ev) {
+  if (!current?.authorized) return;
+  const fast = current.ch["input-fast"];
+  const ch = fast?.readyState === "open" ? fast : current.ch.input;
+  if (ch?.readyState === "open") ch.send(JSON.stringify(ev));
+}
+
 // Mauskoordinaten auf 0..1 relativ zum sichtbaren Videobild (object-fit: contain).
 function normalize(e) {
   const v = e.currentTarget;
@@ -1169,10 +1309,20 @@ function surface() {
 }
 
 for (const el of [ui.video, ui.canvas]) {
-  el.addEventListener("mousemove", (e) => sendInput({ type: "mouse_move", ...normalize(e) }));
+  el.addEventListener("mousemove", (e) => {
+    if (document.pointerLockElement === el) {
+      if (e.movementX || e.movementY) {
+        sendInputFast({ type: "mouse_move_rel", dx: e.movementX, dy: e.movementY });
+      }
+      return;
+    }
+    sendInputFast({ type: "mouse_move", ...normalize(e) });
+  });
   el.addEventListener("mousedown", (e) => {
     surface().focus();
-    sendInput({ type: "mouse_move", ...normalize(e) });
+    if (document.pointerLockElement !== el) {
+      sendInput({ type: "mouse_move", ...normalize(e) });
+    }
     sendInput({ type: "mouse_button", button: BUTTONS[e.button] ?? "left", down: true });
     e.preventDefault();
   });

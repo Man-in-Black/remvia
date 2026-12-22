@@ -8,8 +8,12 @@ use serde::{Deserialize, Serialize};
 /// Protokollversion; wird im `hello` mitgeschickt.
 pub const PROTOCOL_VERSION: u32 = 3;
 
-/// Name des WebRTC-DataChannels für Eingabe-Events.
+/// Name des WebRTC-DataChannels für Eingabe-Events (zuverlässig, geordnet).
 pub const INPUT_CHANNEL: &str = "input";
+
+/// Name des WebRTC-DataChannels für latenzarme Mausbewegungen (ungeordnet,
+/// ohne Neuübertragung). Fällt bei älteren Peers auf [`INPUT_CHANNEL`] zurück.
+pub const INPUT_UNRELIABLE_CHANNEL: &str = "input-fast";
 
 /// Name des WebRTC-DataChannels für Steuer-Nachrichten ([`ViewerControl`],
 /// [`AgentControl`]).
@@ -267,6 +271,8 @@ pub struct IceServer {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InputEvent {
     MouseMove { x: f32, y: f32 },
+    /// Relative Mausbewegung in Pixeln (für Mausfang / Pointer Lock / 3D / Spiele).
+    MouseMoveRel { dx: f32, dy: f32 },
     MouseButton { button: MouseButton, down: bool },
     Wheel { dx: f32, dy: f32 },
     /// `code` entspricht `KeyboardEvent.code` im Browser (z. B. `"KeyA"`).
@@ -304,8 +310,13 @@ pub enum ViewerControl {
     AuthConfirm { viewer_name: String },
     /// Bildschirm wählen; [`ALL_MONITORS`] = alle zusammen.
     SelectMonitor { index: u32 },
-    /// Bildrate (1–60) und Bitrate in kbit/s (200–20000); der Agent begrenzt.
+    /// Bildrate (1–60) und Bitrate in kbit/s (200–30000); der Agent begrenzt.
     SetQuality { fps: u32, bitrate_kbps: u32 },
+    /// Echtzeit-/Low-Latency-Modus (Parsec-ähnlich: 60 fps, hohe Bitrate,
+    /// minimaler Encoder-Puffer) ein- oder ausschalten.
+    SetRealtime { enabled: bool },
+    /// System-Audio-Stream (Opus) ein- oder ausschalten.
+    SetAudio { enabled: bool },
     /// Ziel-Auflösung ändern (0×0 = Originalauflösung wiederherstellen).
     /// Mit `virtual_display = true` wird (sofern unterstützt, z. B. KDE Wayland)
     /// ein virtuelles Display angelegt und auf diese Auflösung gestellt.
@@ -362,6 +373,9 @@ pub enum AgentControl {
         /// Zielsystem unterstützt Auflösungswechsel bzw. virtuelles Display.
         #[serde(default)]
         resolution_change: bool,
+        /// Zielsystem unterstützt System-Audio-Übertragung (Opus).
+        #[serde(default)]
+        audio: bool,
     },
     MonitorChanged { index: u32 },
     /// Zwischenablage des Geräts → Viewer.

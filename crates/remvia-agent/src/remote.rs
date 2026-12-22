@@ -82,6 +82,7 @@ impl Drop for RemotePipeline {
 struct Desired {
     settings: VideoSettings,
     monitor: Option<u32>,
+    realtime: bool,
     clipboard: bool,
     clipboard_enabled: Option<bool>,
 }
@@ -94,6 +95,7 @@ impl Desired {
                 self.settings.fps = *fps;
                 self.settings.bitrate_kbps = *bitrate_kbps;
             }
+            VideoCommand::SetRealtime(enabled) => self.realtime = *enabled,
             VideoCommand::SetResolution { .. } => {}
             VideoCommand::Clipboard(ClipboardCommand::Start) => self.clipboard = true,
             VideoCommand::Clipboard(ClipboardCommand::Enable(e)) => self.clipboard_enabled = Some(*e),
@@ -106,6 +108,9 @@ impl Desired {
         let mut out = vec![ToHelper::Start { settings: self.settings }];
         if let Some(m) = self.monitor {
             out.push(ToHelper::Command(VideoCommand::SelectMonitor(m)));
+        }
+        if self.realtime {
+            out.push(ToHelper::Command(VideoCommand::SetRealtime(true)));
         }
         if self.clipboard {
             out.push(ToHelper::Command(VideoCommand::Clipboard(ClipboardCommand::Start)));
@@ -163,7 +168,7 @@ impl RemotePipeline {
             events: ch.events,
             keyframe: ch.keyframe,
         };
-        let desired = Desired { settings, monitor: None, clipboard: false, clipboard_enabled: None };
+        let desired = Desired { settings, monitor: None, realtime: false, clipboard: false, clipboard_enabled: None };
         Self { task: tokio::spawn(run(io, desired, host)) }
     }
 }

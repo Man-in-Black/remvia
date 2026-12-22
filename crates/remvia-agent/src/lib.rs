@@ -2,6 +2,7 @@
 //! Linux, macOS) und von der Android-App (`remvia-android`) benutzt.
 
 pub mod access;
+pub mod audio;
 pub mod auth;
 pub mod autostart;
 mod capture;

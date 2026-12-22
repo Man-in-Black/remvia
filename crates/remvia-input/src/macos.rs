@@ -170,6 +170,25 @@ impl Injector {
         self.post(self.mouse_event(ty, button, None, 0));
     }
 
+    /// Relative Mausbewegung in Punkten (für Mausfang / 3D / Spiele).
+    pub fn move_rel(&mut self, dx: f64, dy: f64) {
+        self.pos = CGPoint::new(self.pos.x + dx, self.pos.y + dy);
+        let (ty, button) = if self.buttons.contains(&0x110) {
+            (CGEventType::LeftMouseDragged, CGMouseButton::Left)
+        } else if self.buttons.contains(&0x111) {
+            (CGEventType::RightMouseDragged, CGMouseButton::Right)
+        } else if !self.buttons.is_empty() {
+            (CGEventType::OtherMouseDragged, CGMouseButton::Center)
+        } else {
+            (CGEventType::MouseMoved, CGMouseButton::Left)
+        };
+        if let Ok(ev) = self.mouse_event(ty, button, None, 0) {
+            ev.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, dx.round() as i64);
+            ev.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, dy.round() as i64);
+            self.post(Ok(ev));
+        }
+    }
+
     pub fn button(&mut self, button: MouseButton, down: bool) {
         let code = mouse_button_to_evdev(button);
         if down {

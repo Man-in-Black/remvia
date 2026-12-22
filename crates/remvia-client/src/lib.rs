@@ -3,6 +3,7 @@
 //!
 //! Wird vom Desktop-Client (`remvia-ui`) und von der Android-App benutzt.
 
+pub mod audio;
 pub mod decode;
 pub mod net;
 pub mod tls;

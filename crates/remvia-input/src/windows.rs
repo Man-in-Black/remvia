@@ -194,6 +194,15 @@ impl Injector {
         send(&[mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, nx, ny, 0)]);
     }
 
+    /// Relative Mausbewegung in Pixeln (für Mausfang / 3D / Spiele).
+    pub fn move_rel(&mut self, dx: f64, dy: f64) {
+        let ix = dx.round() as i32;
+        let iy = dy.round() as i32;
+        if ix != 0 || iy != 0 {
+            send(&[mouse(MOUSEEVENTF_MOVE, ix, iy, 0)]);
+        }
+    }
+
     pub fn button(&mut self, button: MouseButton, down: bool) {
         let code = mouse_button_to_evdev(button);
         if down {

@@ -27,11 +27,15 @@ use remvia_core::relay::{kind, KeyPair, Opener, Role};
 use remvia_proto::{
     sdp_fingerprint, ActiveSession, AgentControl, AgentToServer, FileMessage, IceCandidate,
     IceServer, InputEvent, SessionId, ViewerControl, CONTROL_CHANNEL, FILE_CHANNEL, INPUT_CHANNEL,
+    INPUT_UNRELIABLE_CHANNEL,
 };
+use rtc::data_channel::RTCDataChannelInit;
 use rtc::interceptor::{Interceptor, Packet, Registry, Slot, StreamInfo, TaggedPacket};
 use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors;
-use rtc::peer_connection::configuration::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_VP8};
+use rtc::peer_connection::configuration::media_engine::{
+    MediaEngine, MIME_TYPE_H264, MIME_TYPE_OPUS, MIME_TYPE_VP8,
+};
 use rtc::peer_connection::configuration::RTCConfigurationBuilder;
 use rtc::peer_connection::sdp::RTCSessionDescription;
 use rtc::peer_connection::transport::RTCIceServer;
@@ -56,6 +60,7 @@ use webrtc::peer_connection::{
 
 use crate::{
     access::{Access, Method},
+    audio::AudioPipeline,
     auth::{random_bytes, security_code},
     clipboard::ClipboardSync,
     files::{self, Upload},
@@ -93,6 +98,7 @@ impl Clipboard {
 
 const VP8_PAYLOAD_TYPE: u8 = 96;
 const H264_PAYLOAD_TYPE: u8 = 102;
+const OPUS_PAYLOAD_TYPE: u8 = 111;
 const MAX_AUTH_ATTEMPTS: u32 = 3;
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
 /// Ohne Anmeldung wird die Sitzung nach dieser Zeit beendet.
@@ -294,8 +300,19 @@ impl Session {
                 payload_type: VP8_PAYLOAD_TYPE,
             },
         };
+        let audio_codec = RTCRtpCodecParameters {
+            rtp_codec: RTCRtpCodec {
+                mime_type: MIME_TYPE_OPUS.to_owned(),
+                clock_rate: 48000,
+                channels: 2,
+                sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+                rtcp_feedback: vec![],
+            },
+            payload_type: OPUS_PAYLOAD_TYPE,
+        };
         let mut media = MediaEngine::default();
         media.register_codec(video_codec.clone(), RtpCodecKind::Video)?;
+        media.register_codec(audio_codec.clone(), RtpCodecKind::Audio)?;
         let keyframe = Arc::new(AtomicBool::new(false));
         let registry = register_default_interceptors(Registry::new(), &mut media)?
             .with(Slot::from(12_500), PliInterceptor::new(keyframe.clone()));
@@ -354,8 +371,39 @@ impl Session {
         )?);
         let sender = pc.add_track(Arc::clone(&track) as Arc<dyn TrackLocal>).await?;
 
+        // Audio-Track (Opus, 48 kHz Stereo; wird erst bei Aktivierung durch den Viewer bespielt)
+        let audio_ssrc = u32::from_le_bytes(random_bytes::<4>());
+        let audio_track = Arc::new(TrackLocalStaticSample::new(
+            Instant::now(),
+            MediaStreamTrack::new(
+                "remvia".to_string(),
+                "audio".to_string(),
+                "audio".to_string(),
+                RtpCodecKind::Audio,
+                vec![RTCRtpEncodingParameters {
+                    rtp_coding_parameters: RTCRtpCodingParameters {
+                        ssrc: Some(audio_ssrc),
+                        ..Default::default()
+                    },
+                    codec: audio_codec.rtp_codec.clone(),
+                    ..Default::default()
+                }],
+            ),
+        )?);
+        let audio_sender = pc.add_track(Arc::clone(&audio_track) as Arc<dyn TrackLocal>).await?;
+
         // DataChannels
         let input_dc = pc.create_data_channel(INPUT_CHANNEL, None).await?;
+        let input_fast_dc = pc
+            .create_data_channel(
+                INPUT_UNRELIABLE_CHANNEL,
+                Some(RTCDataChannelInit {
+                    ordered: false,
+                    max_retransmits: Some(0),
+                    ..Default::default()
+                }),
+            )
+            .await?;
         let control_dc = pc.create_data_channel(CONTROL_CHANNEL, None).await?;
         let files_dc = pc.create_data_channel(FILE_CHANNEL, None).await?;
 
@@ -366,6 +414,7 @@ impl Session {
             tx: input_tx,
         };
         tokio::spawn(input_reader(input_dc, gate.clone()));
+        tokio::spawn(input_reader(input_fast_dc, gate.clone()));
         tokio::spawn(control_reader(control_dc.clone(), ev_tx.clone()));
         tokio::spawn(files_reader(files_dc.clone(), ev_tx.clone()));
 
@@ -382,7 +431,14 @@ impl Session {
             sdp: local.sdp.clone(),
         })?;
 
-        let link: DynLink = Arc::new(WebRtcLink { control_dc, files_dc, track, sender });
+        let link: DynLink = Arc::new(WebRtcLink {
+            control_dc,
+            files_dc,
+            track,
+            sender,
+            audio_track,
+            audio_sender,
+        });
         let id = p.session_id.clone();
         Actor::spawn(p, link, gate, input_rx, keyframe, agent_fp, None, ev_tx.clone(), ev_rx);
         Ok(Self { id, events: ev_tx, kind: Kind::WebRtc { pc } })
@@ -575,6 +631,7 @@ struct Actor {
     viewer_name: String,
 
     pipeline: Option<VideoPipeline>,
+    audio: Option<AudioPipeline>,
     video_cmd: Option<std::sync::mpsc::Sender<VideoCommand>>,
     clipboard: Option<Clipboard>,
     window: Option<ui::Window>,
@@ -614,6 +671,7 @@ impl Actor {
             method: None,
             viewer_name: "Techniker".into(),
             pipeline: None,
+            audio: None,
             video_cmd: None,
             clipboard: None,
             window: None,
@@ -765,8 +823,47 @@ impl Actor {
                 if let Some(tx) = &self.video_cmd {
                     let _ = tx.send(VideoCommand::SetQuality {
                         fps: fps.clamp(1, 60),
-                        bitrate_kbps: bitrate_kbps.clamp(200, 20_000),
+                        bitrate_kbps: bitrate_kbps.clamp(200, 30_000),
                     });
+                }
+            }
+            ViewerControl::SetRealtime { enabled } => {
+                info!(
+                    "Sitzung {}: Echtzeit-Modus {}",
+                    short(&self.id),
+                    if enabled { "aktiviert" } else { "deaktiviert" }
+                );
+                if let Some(tx) = &self.video_cmd {
+                    let _ = tx.send(VideoCommand::SetRealtime(enabled));
+                }
+            }
+            ViewerControl::SetAudio { enabled } => {
+                if enabled {
+                    if self.audio.is_none() {
+                        let (tx, rx) = mpsc::channel(16);
+                        match AudioPipeline::start(tx) {
+                            Ok(pipe) => {
+                                if let Err(e) = self.link.start_audio(rx).await {
+                                    warn!("Audio-Track starten fehlgeschlagen: {e:#}");
+                                    self.ctrl(&AgentControl::Error {
+                                        message: format!("Audio nicht verfügbar: {e}"),
+                                    })
+                                    .await;
+                                } else {
+                                    self.audio = Some(pipe);
+                                }
+                            }
+                            Err(e) => {
+                                warn!("Audio-Aufnahme fehlgeschlagen: {e:#}");
+                                self.ctrl(&AgentControl::Error {
+                                    message: format!("Audio nicht verfügbar: {e}"),
+                                })
+                                .await;
+                            }
+                        }
+                    }
+                } else {
+                    self.audio = None;
                 }
             }
             ViewerControl::SetResolution { width, height, virtual_display } => {
@@ -1054,6 +1151,7 @@ impl Actor {
                     files: cfg.allow_files,
                     codec: self.video.codec,
                     resolution_change,
+                    audio: crate::audio::is_available(),
                 };
                 self.ctrl(&msg).await;
             }

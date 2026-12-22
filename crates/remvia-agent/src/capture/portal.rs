@@ -779,6 +779,11 @@ impl<'a> Injector<'a> {
                         .await?;
                 }
             }
+            InputEvent::MouseMoveRel { dx, dy } => {
+                self.rd
+                    .notify_pointer_motion(self.session, dx as f64, dy as f64, Default::default())
+                    .await?;
+            }
             InputEvent::MouseButton { button, down } => {
                 let code = mouse_button_to_evdev(button);
                 if down {
@@ -1039,7 +1044,9 @@ fn open_stream(
             Choice,
             Range,
             Fraction,
-            spa::utils::Fraction { num: fps, denom: 1 },
+            // Mindestens 60 fps anbieten, damit der Echtzeit-Modus ohne
+            // Stream-Neustart sofort volle 60 fps erhält (video.rs drosselt).
+            spa::utils::Fraction { num: fps.max(60), denom: 1 },
             spa::utils::Fraction { num: 0, denom: 1 },
             spa::utils::Fraction { num: 1000, denom: 1 }
         ),

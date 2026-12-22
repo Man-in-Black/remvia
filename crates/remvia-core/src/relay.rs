@@ -40,6 +40,8 @@ pub mod kind {
     pub const VIDEO: u8 = 5;
     /// Viewer bittet um ein Schlüsselbild (z. B. nach Dekodierfehler).
     pub const KEYFRAME_REQUEST: u8 = 6;
+    /// Ein einzelnes Opus-Audio-Paket (48 kHz Stereo, 20 ms).
+    pub const AUDIO: u8 = 7;
 }
 
 pub const VIDEO_KEYFRAME: u8 = 1;

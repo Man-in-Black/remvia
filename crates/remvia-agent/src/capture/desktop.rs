@@ -484,6 +484,7 @@ pub(super) fn input_thread(
                     inj.move_to(px, py);
                 }
             }
+            InputEvent::MouseMoveRel { dx, dy } => inj.move_rel(dx as f64, dy as f64),
             InputEvent::MouseButton { button, down } => inj.button(button, down),
             InputEvent::Wheel { dx, dy } => inj.wheel(dx, dy),
             InputEvent::Key { code, down } => inj.key(&code, down),

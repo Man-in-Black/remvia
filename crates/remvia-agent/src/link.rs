@@ -21,7 +21,7 @@ use webrtc::{
     rtp_transceiver::RtpSender,
 };
 
-use crate::video::EncodedFrame;
+use crate::{audio::EncodedAudio, video::EncodedFrame};
 
 #[async_trait::async_trait]
 pub trait Link: Send + Sync {
@@ -33,6 +33,8 @@ pub trait Link: Send + Sync {
     async fn file_data(&self, data: Bytes) -> Result<()>;
     /// Startet die Weitergabe kodierter Bilder.
     async fn start_video(&self, frames: mpsc::Receiver<EncodedFrame>) -> Result<()>;
+    /// Startet die Weitergabe kodierter Audio-Pakete (Opus, 48 kHz Stereo).
+    async fn start_audio(&self, frames: mpsc::Receiver<EncodedAudio>) -> Result<()>;
 }
 
 pub type DynLink = Arc<dyn Link>;
@@ -52,6 +54,8 @@ pub struct WebRtcLink {
     pub files_dc: Arc<dyn DataChannel>,
     pub track: Arc<TrackLocalStaticSample>,
     pub sender: Arc<dyn RtpSender>,
+    pub audio_track: Arc<TrackLocalStaticSample>,
+    pub audio_sender: Arc<dyn RtpSender>,
 }
 
 #[async_trait::async_trait]
@@ -98,6 +102,38 @@ impl Link for WebRtcLink {
                 };
                 if let Err(e) = track.sample_writer(ssrc, payload_type).write_sample(&sample).await {
                     debug!("Sample nicht gesendet: {e}");
+                }
+            }
+        });
+        Ok(())
+    }
+
+    async fn start_audio(&self, mut frames: mpsc::Receiver<EncodedAudio>) -> Result<()> {
+        let payload_type = self
+            .audio_sender
+            .get_parameters()
+            .await?
+            .rtp_parameters
+            .codecs
+            .first()
+            .map(|c| c.payload_type)
+            .ok_or_else(|| anyhow!("kein ausgehandelter Audio-Codec"))?;
+        let ssrc = *self
+            .audio_track
+            .ssrcs()
+            .await
+            .first()
+            .ok_or_else(|| anyhow!("Audio-Track ohne SSRC"))?;
+        let track = Arc::clone(&self.audio_track);
+        tokio::spawn(async move {
+            while let Some(frame) = frames.recv().await {
+                let sample = Sample {
+                    data: frame.data,
+                    duration: frame.duration,
+                    ..Sample::new(Instant::now())
+                };
+                if let Err(e) = track.sample_writer(ssrc, payload_type).write_sample(&sample).await {
+                    debug!("Audio-Sample nicht gesendet: {e}");
                 }
             }
         });
@@ -206,6 +242,28 @@ impl Link for RelayLink {
                     if out.send(RelayLink::frame(&sid, sealed)).await.is_err() {
                         return;
                     }
+                }
+            }
+        });
+        Ok(())
+    }
+
+    async fn start_audio(&self, mut frames: mpsc::Receiver<EncodedAudio>) -> Result<()> {
+        let sealer = Arc::clone(&self.sealer);
+        let out = self.out.clone();
+        let sid = self.session_id.clone();
+        tokio::spawn(async move {
+            while let Some(frame) = frames.recv().await {
+                let mut sealer = sealer.lock().await;
+                if out.capacity() < 2 {
+                    if out.is_closed() {
+                        break;
+                    }
+                    continue; // Audio bei Stau verwerfen statt verzögern
+                }
+                let sealed = sealer.seal(kind::AUDIO, &frame.data);
+                if out.send(RelayLink::frame(&sid, sealed)).await.is_err() {
+                    return;
                 }
             }
         });

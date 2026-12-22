@@ -16,12 +16,14 @@ use futures_util::{SinkExt, StreamExt};
 use remvia_core::relay::{self, kind, KeyPair, Role, Sealer, VideoAssembler};
 use remvia_proto::{
     sdp_fingerprint, AgentControl, FileMessage, IceCandidate, IceServer, ServerToViewer,
-    VideoCodec, ViewerToServer, RELAY_SESSION_ID_LEN,
+    VideoCodec, ViewerToServer, INPUT_UNRELIABLE_CHANNEL, RELAY_SESSION_ID_LEN,
 };
 use rtc::interceptor::Registry;
 use rtc::media::io::sample_builder::SampleBuilder;
 use rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors;
-use rtc::peer_connection::configuration::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_VP8};
+use rtc::peer_connection::configuration::media_engine::{
+    MediaEngine, MIME_TYPE_H264, MIME_TYPE_OPUS, MIME_TYPE_VP8,
+};
 use rtc::peer_connection::configuration::RTCConfigurationBuilder;
 use rtc::peer_connection::sdp::RTCSessionDescription;
 use rtc::peer_connection::transport::RTCIceServer;
@@ -59,12 +61,16 @@ pub enum NetEvent {
     FileText(FileMessage),
     FileData(Bytes),
     Video { codec: VideoCodec, data: Bytes, keyframe: bool },
+    /// Ein einzelnes Opus-Audio-Paket (48 kHz Stereo, 20 ms).
+    Audio(Bytes),
     Closed(String),
 }
 
 pub enum NetCmd {
     Control(String),
     Input(String),
+    /// Latenzarme Mausbewegung (ungeordneter DataChannel `input-fast` wenn verfügbar).
+    InputFast(String),
     KeyframeRequest,
     Close,
 }
@@ -146,6 +152,7 @@ struct Rtc {
     pc: Option<Arc<dyn PeerConnection>>,
     control: Option<Arc<dyn DataChannel>>,
     input: Option<Arc<dyn DataChannel>>,
+    input_fast: Option<Arc<dyn DataChannel>>,
     files: Option<Arc<dyn DataChannel>>,
     track: Option<(Arc<dyn TrackRemote>, u32)>,
     connected: bool,
@@ -213,9 +220,20 @@ async fn new_peer(ice: Vec<IceServer>, tx: mpsc::UnboundedSender<Internal>) -> R
         },
         payload_type: 96,
     };
+    let opus = RTCRtpCodecParameters {
+        rtp_codec: RTCRtpCodec {
+            mime_type: MIME_TYPE_OPUS.to_owned(),
+            clock_rate: 48000,
+            channels: 2,
+            sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+            rtcp_feedback: vec![],
+        },
+        payload_type: 111,
+    };
     let mut media = MediaEngine::default();
     media.register_codec(h264, RtpCodecKind::Video)?;
     media.register_codec(vp8, RtpCodecKind::Video)?;
+    media.register_codec(opus, RtpCodecKind::Audio)?;
     let registry = register_default_interceptors(Registry::new(), &mut media)?;
     let config = RTCConfigurationBuilder::new()
         .with_ice_servers(
@@ -342,6 +360,17 @@ async fn read_track(track: Arc<dyn TrackRemote>, out: Out) {
                     need_key = false;
                 }
                 out.send(NetEvent::Video { codec, data: sample.data, keyframe });
+            }
+        }
+    }
+}
+
+/// Empfängt Opus-RTP-Pakete von einem Audio-Track und reicht sie direkt weiter.
+async fn read_audio_track(track: Arc<dyn TrackRemote>, out: Out) {
+    while let Some(ev) = track.poll().await {
+        if let TrackRemoteEvent::OnRtpPacket(pkt) = ev {
+            if !pkt.payload.is_empty() {
+                out.send(NetEvent::Audio(pkt.payload));
             }
         }
     }
@@ -489,15 +518,20 @@ async fn attempt(
                     match label.as_str() {
                         "control" => rtc.control = Some(dc.clone()),
                         "input" => rtc.input = Some(dc.clone()),
+                        l if l == INPUT_UNRELIABLE_CHANNEL => rtc.input_fast = Some(dc.clone()),
                         "files" => rtc.files = Some(dc.clone()),
                         _ => {}
                     }
                     tokio::spawn(read_channel(dc, label, out.clone()));
                 }
                 Internal::Track(track) => {
-                    let ssrc = track.ssrcs().await.first().copied().unwrap_or(0);
-                    rtc.track = Some((track.clone(), ssrc));
-                    tokio::spawn(read_track(track, out.clone()));
+                    if track.kind().await == RtpCodecKind::Audio {
+                        tokio::spawn(read_audio_track(track, out.clone()));
+                    } else {
+                        let ssrc = track.ssrcs().await.first().copied().unwrap_or(0);
+                        rtc.track = Some((track.clone(), ssrc));
+                        tokio::spawn(read_track(track, out.clone()));
+                    }
                 }
             },
             _ = &mut ice_deadline, if !relay && !rtc.connected => {
@@ -507,17 +541,19 @@ async fn attempt(
                 ws_tx.send(Message::Ping(Bytes::new())).await?;
             }
             Some(cmd) = cmds.recv() => {
-                let (k, payload): (u8, Bytes) = match cmd {
+                let (k, payload, fast): (u8, Bytes, bool) = match cmd {
                     NetCmd::Close => break Outcome::Closed("Getrennt".into()),
-                    NetCmd::Control(t) => (kind::CONTROL, t.into()),
-                    NetCmd::Input(t) => (kind::INPUT, t.into()),
-                    NetCmd::KeyframeRequest => (kind::KEYFRAME_REQUEST, Bytes::new()),
+                    NetCmd::Control(t) => (kind::CONTROL, t.into(), false),
+                    NetCmd::Input(t) => (kind::INPUT, t.into(), false),
+                    NetCmd::InputFast(t) => (kind::INPUT, t.into(), true),
+                    NetCmd::KeyframeRequest => (kind::KEYFRAME_REQUEST, Bytes::new(), false),
                 };
                 if let (Some(s), Some(sid)) = (sealer.as_mut(), &session) {
                     ws_tx.send(relay_frame(sid, s.seal(k, &payload))).await?;
                 } else {
                     let dc = match k {
                         kind::CONTROL => &rtc.control,
+                        kind::INPUT if fast && rtc.input_fast.is_some() => &rtc.input_fast,
                         kind::INPUT => &rtc.input,
                         _ => {
                             if let Some((t, ssrc)) = &rtc.track {
@@ -588,6 +624,7 @@ fn relay_in(
                 out.send(NetEvent::Video { codec: *codec, data: Bytes::from(frame), keyframe });
             }
         }
+        kind::AUDIO => out.send(NetEvent::Audio(Bytes::from(data))),
         other => bail!("Unbekannter Relay-Rahmen {other}"),
     }
     Ok(())

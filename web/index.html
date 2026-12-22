@@ -88,6 +88,18 @@
           <option value="best">Beste Qualität</option>
           <option value="low">Niedrige Bandbreite</option>
         </select>
+        <button id="btn-realtime" class="ghost" type="button" hidden
+                title="Echtzeit-Modus wie Parsec (60 fps, hohe Bitrate, minimale Latenz)">
+          ⚡ Echtzeit
+        </button>
+        <button id="btn-audio" class="ghost" type="button" hidden
+                title="System-Audio vom Gerät wiedergeben">
+          🔇 Audio
+        </button>
+        <button id="btn-pointer-lock" class="ghost" type="button" hidden
+                title="Mausfang / Relative Maus für 3D-Apps &amp; Spiele (Esc beendet)">
+          🎯 Mausfang
+        </button>
         <label id="clip-wrap" class="toggle" hidden title="Zwischenablage in beide Richtungen abgleichen">
           <input type="checkbox" id="clip-toggle"> Zwischenablage
         </label>
@@ -105,6 +117,7 @@
     <div class="session-body">
       <div class="stage">
         <video id="screen" autoplay playsinline muted tabindex="0"></video>
+        <audio id="remote-audio" autoplay playsinline hidden></audio>
         <canvas id="screen-canvas" tabindex="0" hidden></canvas>
         <div id="stage-hint" class="stage-hint">Verbinde …</div>
 
