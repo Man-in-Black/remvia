@@ -41,6 +41,11 @@ pub fn run(opts: Options) -> i32 {
     let native = eframe::NativeOptions {
         viewport: theme::viewport(&format!("Remvia – {}", store::format_id(&opts.device_id)), [1280.0, 800.0])
             .with_min_inner_size([560.0, 360.0]),
+        // Strg+C/X/V nicht von egui-winit abfangen lassen: das verschluckt Strg+V
+        // bei leerer/nicht-textueller lokaler Zwischenablage und verliert die
+        // exakte Tastenreihenfolge. Lokale Textfelder bekommen die Kürzel gezielt
+        // in `forward_local_clipboard_shortcuts`.
+        clipboard_shortcuts: false,
         ..Default::default()
     };
     let res = eframe::run_native("remvia-viewer", native, Box::new(move |cc| Ok(Box::new(Viewer::new(cc, opts)))));
@@ -249,7 +254,6 @@ pub struct Viewer {
     /// Ziel ist Android: druckbare Zeichen als Text statt als Tastencode.
     android: bool,
     pressed: HashSet<&'static str>,
-    mods: [bool; 4],
     last_pos: Option<(f32, f32)>,
     /// Lokalen Mauszeiger über dem Bild zeigen (sofortige Rückmeldung,
     /// der Zeiger im Bild kommt erst mit dem Video).
@@ -285,6 +289,8 @@ pub struct Viewer {
 impl Viewer {
     fn new(cc: &eframe::CreationContext<'_>, opts: Options) -> Self {
         theme::install(&cc.egui_ctx);
+        // Strg+Plus / Strg+Minus / Strg+0 an das ferne Gerät statt an den egui-Zoom.
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let ctx = cc.egui_ctx.clone();
         let (ev_tx, events) = stdmpsc::channel();
         let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx.request_repaint());
@@ -382,7 +388,6 @@ impl Viewer {
             capture: true,
             android: false,
             pressed: HashSet::new(),
-            mods: [false; 4],
             last_pos: None,
             local_cursor: true,
             fullscreen: false,
@@ -491,7 +496,6 @@ impl Viewer {
         for code in std::mem::take(&mut self.pressed) {
             self.input(&InputEvent::Key { code: code.into(), down: false });
         }
-        self.mods = [false; 4];
     }
 
     fn viewer_name(&self) -> String {
@@ -873,7 +877,6 @@ impl Viewer {
         bar_rect: Option<egui::Rect>,
     ) {
         let events = ctx.input(|i| i.events.clone());
-        let modifiers = ctx.input(|i| i.modifiers);
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         let typing_elsewhere = ctx.memory(|m| m.focused().is_some_and(|id| id != canvas_id));
         let keys_active = self.capture && focused && !typing_elsewhere;
@@ -885,15 +888,6 @@ impl Viewer {
             let ly = ((p.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
             map_uv(uv, lx, ly)
         };
-        if keys_active {
-            for (i, (code, get)) in keys::MODIFIERS.iter().enumerate() {
-                let now = get(&modifiers);
-                if now != self.mods[i] {
-                    self.mods[i] = now;
-                    self.key(code, now);
-                }
-            }
-        }
         // Mausbewegungen eines Bildes zur letzten zusammenfassen: eine hochfrequente
         // Maus erzeugt sonst viele Ereignisse, die das Gerät einzeln abarbeitet.
         let mut moved: Option<(f32, f32)> = None;
@@ -942,10 +936,25 @@ impl Viewer {
                 egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } if self.pointer_lock => {
                     self.set_pointer_lock(ctx, false);
                 }
-                egui::Event::Key { key, physical_key, pressed, .. } if keys_active || !pressed => {
+                egui::Event::Key { key, physical_key, pressed, repeat, modifiers: ev_mods } if keys_active || !pressed => {
                     if let Some(code) = keys::code(physical_key.unwrap_or(key)) {
+                        if pressed && repeat && keys::is_modifier(code) {
+                            continue;
+                        }
+                        // Vor Strg+V / Cmd+V die lokale Zwischenablage sofort übertragen.
+                        if pressed
+                            && !repeat
+                            && code == "KeyV"
+                            && self.clip_sync
+                            && (ev_mods.ctrl
+                                || ev_mods.mac_cmd
+                                || self.pressed.contains("ControlLeft")
+                                || self.pressed.contains("ControlRight"))
+                        {
+                            self.push_local_clipboard();
+                        }
                         // Android: Zeichen kommen als Text (Belegung des Viewers).
-                        if pressed && self.android && keys::printable(code) && !modifiers.ctrl && !modifiers.command {
+                        if pressed && self.android && keys::printable(code) && !ev_mods.ctrl && !ev_mods.command {
                             continue;
                         }
                         self.key(code, pressed);
@@ -953,16 +962,6 @@ impl Viewer {
                 }
                 egui::Event::Text(text) if keys_active && self.android => {
                     self.input(&InputEvent::Text { text });
-                }
-                // egui fängt Strg+C/X/V ab und meldet sie als eigene Ereignisse.
-                egui::Event::Copy if keys_active => self.tap("KeyC"),
-                egui::Event::Cut if keys_active => self.tap("KeyX"),
-                egui::Event::Paste(text) if keys_active => {
-                    if self.clip_sync {
-                        self.clip_last = Some(text.clone());
-                        self.ctrl(&ViewerControl::Clipboard { text });
-                    }
-                    self.tap("KeyV");
                 }
                 egui::Event::WindowFocused(false) => {
                     self.release_all();
@@ -979,9 +978,59 @@ impl Viewer {
         }
     }
 
-    fn tap(&mut self, code: &'static str) {
-        self.input(&InputEvent::Key { code: code.into(), down: true });
-        self.input(&InputEvent::Key { code: code.into(), down: false });
+    /// Da `clipboard_shortcuts` für den Viewer deaktiviert ist, übersetzen wir
+    /// Strg+C/X/V nur dann in egui-Zwischenablage-Ereignisse, wenn ein lokales
+    /// Eingabefeld (Kennwort, Chat, Dateipfad) aktiv ist.
+    fn forward_local_clipboard_shortcuts(&mut self, ctx: &egui::Context) {
+        let typing_local = self.auth != Auth::Done
+            || self.closed.is_some()
+            || !self.capture
+            || ctx.memory(|m| m.focused().is_some_and(|id| id != egui::Id::unique("bild")));
+        if !typing_local {
+            return;
+        }
+        let mut extra = Vec::new();
+        ctx.input(|i| {
+            for ev in &i.events {
+                let egui::Event::Key { key, pressed: true, modifiers, .. } = ev else { continue };
+                let is_cut = *key == egui::Key::Cut
+                    || (modifiers.command_only() && *key == egui::Key::X)
+                    || (cfg!(target_os = "windows") && modifiers.shift && *key == egui::Key::Delete);
+                let is_copy = *key == egui::Key::Copy
+                    || (modifiers.command_only() && *key == egui::Key::C)
+                    || (cfg!(target_os = "windows") && modifiers.ctrl && *key == egui::Key::Insert);
+                let is_paste = *key == egui::Key::Paste
+                    || (modifiers.command_only() && *key == egui::Key::V)
+                    || (cfg!(target_os = "windows") && modifiers.shift && *key == egui::Key::Insert);
+                if is_cut {
+                    extra.push(egui::Event::Cut);
+                } else if is_copy {
+                    extra.push(egui::Event::Copy);
+                } else if is_paste {
+                    if let Some(cb) = &mut self.clipboard {
+                        if let Ok(text) = cb.get_text() {
+                            let text = text.replace("\r\n", "\n");
+                            if !text.is_empty() {
+                                extra.push(egui::Event::Paste(text));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        if !extra.is_empty() {
+            ctx.input_mut(|i| i.events.extend(extra));
+        }
+    }
+
+    fn push_local_clipboard(&mut self) {
+        let Some(cb) = &mut self.clipboard else { return };
+        if let Ok(text) = cb.get_text() {
+            if self.clip_last.as_deref() != Some(text.as_str()) && text.len() <= 1_000_000 {
+                self.clip_last = Some(text.clone());
+                self.ctrl(&ViewerControl::Clipboard { text });
+            }
+        }
     }
 
     fn combo(&mut self, keys: &[&str]) {
@@ -1663,6 +1712,7 @@ impl eframe::App for Viewer {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F11)) {
             self.toggle_fullscreen(&ctx);
         }
+        self.forward_local_clipboard_shortcuts(&ctx);
 
         let p = theme::pal(ui);
         let bar_frame = egui::Frame::new().fill(p.surface).inner_margin(egui::Margin::symmetric(12, 8));

@@ -1342,7 +1342,7 @@ for (const el of [ui.video, ui.canvas]) {
 
   el.addEventListener("keydown", async (e) => {
     e.preventDefault();
-    if (e.repeat && (e.key === "Shift" || e.key === "Control" || e.key === "Alt" || e.key === "Meta")) return;
+    if (e.repeat && (e.key === "Shift" || e.key === "Control" || e.key === "Alt" || e.key === "AltGraph" || e.key === "Meta")) return;
     // Vor Strg+V die lokale Zwischenablage übertragen.
     if (!e.repeat && e.code === "KeyV" && (e.ctrlKey || e.metaKey) && ui.clipToggle.checked) {
       await pushLocalClipboard();
